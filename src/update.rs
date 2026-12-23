@@ -113,6 +113,22 @@ fn sha256_file(path: &Path) -> Result<String> {
         .collect())
 }
 
+/// The installed copy, if it's a newer version than this one.
+pub fn newer_installed_copy() -> Option<PathBuf> {
+    let installed = crate::setup::installed_exe_path().ok()?;
+    if !installed.is_file() {
+        return None;
+    }
+    // Prints "bnet-launcher 1.2.0".
+    let out = std::process::Command::new(&installed)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    is_newer(text.split_whitespace().last()?, env!("CARGO_PKG_VERSION")).then_some(installed)
+}
+
 /// "1.2.0" > "1.1.9"; pre-release suffixes ("-beta.2") are ignored.
 fn is_newer(candidate: &str, current: &str) -> bool {
     fn parts(v: &str) -> Vec<u64> {

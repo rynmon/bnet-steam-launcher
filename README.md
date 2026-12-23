@@ -74,7 +74,9 @@ Signing in and updating don't count towards the startup wait, so neither gets cu
 
 ### Updating
 
-When a new version is out, the window says so. Press **Update now**: the app downloads it from GitHub, checks it against the release's published SHA-256 checksums (`SHA256SUMS`), replaces the installed copy the shortcuts run, and reopens. If the footer then shows **Update N**, press **Save to Steam** so those shortcuts get the new version's launch options.
+The app looks for a new version when it opens, or when you press **Check for updates**. If there is one, press **Update now**: the app downloads it from GitHub, checks it against the release's published SHA-256 checksums (`SHA256SUMS`), replaces the installed copy the shortcuts run, and reopens. If the footer then shows **Update N**, press **Save to Steam** so those shortcuts get the new version's launch options.
+
+If you open an older download later on, it opens the updated copy instead.
 
 You can also update by hand: download the new version, open it, and press **Save to Steam**.
 
