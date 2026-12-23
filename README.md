@@ -67,6 +67,7 @@ Releases also have the same program without the AppImage packaging, as `bnet-lau
 
 After you press Play, a full-screen page in Game Mode and Big Picture (a window on the desktop) shows where things are: **Starting Battle.net**, **Sign in to Battle.net**, **Updating** the game, or what went wrong. Use a controller (left/right, A, and B to cancel), the keyboard, a mouse or touch.
 
+- On Windows, Battle.net stays minimized meanwhile. Open it from the taskbar and it's left open.
 - **Show Battle.net** closes the page so you can sign in or press Update. The game still starts by itself afterwards.
 - **Cancel** closes Battle.net and ends the launch.
 - **Try again** appears if the game didn't start.
@@ -75,7 +76,9 @@ Signing in and updating don't count towards the startup wait, so neither gets cu
 
 ### Updating
 
-When a new version is out, the window says so. Press **Update now**: the app downloads it from GitHub, checks it against the release's published SHA-256 checksums (`SHA256SUMS`), replaces the installed copy the shortcuts run, and reopens. If the footer then shows **Update N**, press **Save to Steam** so those shortcuts get the new version's launch options.
+The app looks for a new version when it opens, or when you press **Check for updates**. If there is one, press **Update now**: the app downloads it from GitHub, checks it against the release's published SHA-256 checksums (`SHA256SUMS`), replaces the installed copy the shortcuts run, and reopens. If the footer then shows **Update N**, press **Save to Steam** so those shortcuts get the new version's launch options.
+
+If you open an older download later on, it opens the updated copy instead.
 
 You can also update by hand: download the new version, open it, and press **Save to Steam**.
 

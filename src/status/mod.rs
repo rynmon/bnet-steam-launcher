@@ -149,6 +149,10 @@ impl Status {
         }
     }
 
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     pub fn close(&mut self) {
         if let Some(mut o) = self.open.take() {
             let _ = o.child.kill();

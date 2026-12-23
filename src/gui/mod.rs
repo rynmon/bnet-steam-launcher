@@ -17,6 +17,13 @@ use crate::steam::{Account, ShortcutInfo, Shortcuts, SteamInstall};
 use crate::update::Release;
 
 pub fn run() -> anyhow::Result<()> {
+    // An old download opened again after the app updated itself: saving from it would put the old
+    // version back, so open the installed one instead.
+    if let Some(installed) = crate::update::newer_installed_copy()
+        && std::process::Command::new(installed).spawn().is_ok()
+    {
+        return Ok(());
+    }
     // Add the app to the Start menu (Windows) or application menu (Linux, where this .desktop
     // entry is also how the window gets its icon). It points at the installed copy if there is
     // one, else at this file; saving shortcuts installs the copy and repoints it.
@@ -92,7 +99,11 @@ struct App {
     artwork: bool,
     /// A newer release on GitHub.
     newer: Option<Release>,
-    update_check: Option<Receiver<Option<Release>>>,
+    update_check: Option<Receiver<Result<Option<Release>, String>>>,
+    /// Whether the check under way was asked for with the button, so its answer is always shown.
+    check_asked: bool,
+    /// The answer to that, when it isn't a newer release.
+    check_answer: Option<Result<String, String>>,
     /// Installing `newer`: the installed copy's path once it's in place.
     updating: Option<Receiver<Result<PathBuf, String>>>,
     /// An action waiting for the user's OK, and whether Steam was running when it was asked.
@@ -104,13 +115,6 @@ struct App {
 impl App {
     fn new() -> Self {
         let config = Config::load();
-        let update_check = config.check_updates.then(|| {
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::update::newer_release().ok().flatten());
-            });
-            rx
-        });
         let mut app = App {
             steam: None,
             accounts: Vec::new(),
@@ -129,14 +133,33 @@ impl App {
             artwork: !config.steamgriddb_key.is_empty(),
             config,
             newer: None,
-            update_check,
+            update_check: None,
+            check_asked: false,
+            check_answer: None,
             updating: None,
             confirm: None,
             working: None,
             result: None,
         };
+        if app.config.check_updates {
+            app.check_for_update(false);
+        }
         app.detect();
         app
+    }
+
+    /// Asks GitHub for a newer release in the background.
+    fn check_for_update(&mut self, asked: bool) {
+        self.check_asked = asked;
+        self.check_answer = None;
+        if self.update_check.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::update::newer_release().map_err(|e| format!("{e:#}")));
+        });
+        self.update_check = Some(rx);
     }
 
     /// Finds Steam, its accounts and Battle.net again, then reloads everything else.
@@ -313,9 +336,17 @@ impl App {
         }
         if let Some(rx) = &self.update_check {
             match rx.try_recv() {
-                Ok(newer) => {
-                    self.newer = newer;
+                Ok(found) => {
                     self.update_check = None;
+                    self.check_answer = match &found {
+                        _ if !self.check_asked => None,
+                        Ok(Some(_)) => None,
+                        Ok(None) => Some(Ok("You have the latest version.".into())),
+                        Err(e) => Some(Err(format!("Couldn't check for updates: {e}"))),
+                    };
+                    if let Ok(newer) = found {
+                        self.newer = newer;
+                    }
                 }
                 Err(TryRecvError::Empty) => busy = true,
                 Err(TryRecvError::Disconnected) => self.update_check = None,
@@ -418,6 +449,21 @@ impl eframe::App for App {
                         .clicked()
                     {
                         self.detect();
+                    }
+                    let checking = self.update_check.is_some();
+                    if ui
+                        .add_enabled(
+                            !checking && !self.busy(),
+                            egui::Button::new(if checking {
+                                "Checking..."
+                            } else {
+                                "Check for updates"
+                            }),
+                        )
+                        .on_hover_text("Asks GitHub whether there's a newer version of this app")
+                        .clicked()
+                    {
+                        self.check_for_update(true);
                     }
                     ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
                 });

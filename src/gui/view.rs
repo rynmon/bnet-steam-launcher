@@ -31,6 +31,15 @@ impl App {
     /// "Version X is available", with a button to install it when the release allows that.
     pub(super) fn update_notice(&mut self, ui: &mut egui::Ui) {
         let Some(release) = &self.newer else {
+            match &self.check_answer {
+                Some(Ok(answer)) => {
+                    ui.label(answer);
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                }
+                None => {}
+            }
             return;
         };
         let (version, page, can_install) = (
