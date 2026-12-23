@@ -7,6 +7,9 @@
 //! Steam launch, sends the launch command, waits for the game, and stays alive until it exits.
 //! Battle.net is then closed so Steam clears the in-game status.
 //!
+//! Until the game is up, a status screen says what's going on (see `status`), and `flow` decides
+//! when to send the launch command and when to give up.
+//!
 //! On Linux the shortcut's target is Battle.net.exe under Proton, and the launch options end in
 //! `-- %command%`: the Proton command Steam built is run from here, and the launch command is sent
 //! with a direct `proton run` call (re-running Steam's whole container chain can start a second,
@@ -18,7 +21,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::bnet;
+use crate::flow::{Flow, GaveUp, Phase, Seen, Timing};
 use crate::procs::{self, Proc};
+use crate::status::{Button, Screen, Status};
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct RunArgs {
@@ -39,13 +45,15 @@ pub struct RunArgs {
     /// Max seconds to wait for Battle.net before sending the launch command anyway [Windows 20, Linux 30].
     #[arg(long)]
     pub bnet_max_wait: Option<u64>,
-    /// Extra seconds to wait after Battle.net appears [Windows 3, Linux 8].
+    /// Seconds to wait after Battle.net's main window appears [3; 8 after its process if its
+    /// windows can't be seen on Linux].
     #[arg(long)]
     pub settle_delay: Option<u64>,
     /// Resend the launch command every this-many seconds until the game appears.
     #[arg(long, default_value_t = 10)]
     pub retry_after: u64,
-    /// Give up if the game hasn't appeared after this many seconds.
+    /// Give up if the game hasn't appeared after this many seconds, not counting time spent
+    /// signing in or updating.
     #[arg(long, default_value_t = 120)]
     pub startup_wait: u64,
     /// After the game exits, watch this many seconds for it to come back (self-restart after a
@@ -55,6 +63,9 @@ pub struct RunArgs {
     /// Don't show an error popup/notification when the launch fails.
     #[arg(long)]
     pub no_popup: bool,
+    /// Don't show the status screen while the game starts.
+    #[arg(long)]
+    pub no_status: bool,
     /// Linux: the command Steam built for this shortcut (`-- %command%`).
     #[arg(last = true)]
     pub command: Vec<String>,
@@ -107,9 +118,13 @@ fn set_started_bnet() {
     }
 }
 
-/// Runs once; later calls do nothing.
+/// Runs once; later calls do nothing, except wait for the first to finish (a Stop from Steam
+/// arriving meanwhile mustn't exit halfway through it).
 fn cleanup() {
-    let Some(c) = CLEANUP.lock().ok().and_then(|mut c| c.take()) else {
+    let Ok(mut guard) = CLEANUP.lock() else {
+        return;
+    };
+    let Some(c) = guard.take() else {
         return;
     };
     // Battle.net is only closed if this run started it: when the game was already running, the
@@ -138,19 +153,47 @@ const NOT_THE_GAME: &[&str] = &[
     "setup",
 ];
 
+fn dir_prefix(dir: &str) -> String {
+    let dir = procs::normalize(dir.trim_end_matches(['/', '\\']));
+    format!("{dir}/")
+}
+
+/// Blizzard's folders for versions of one game installed side by side: `_retail_`, `_classic_`.
+fn is_version_dir(name: &str) -> bool {
+    name.len() > 2 && name.starts_with('_') && name.ends_with('_')
+}
+
 impl GameMatcher {
     fn new(args: &RunArgs) -> Self {
         GameMatcher {
             names: args.processes.iter().map(|p| procs::exe_name(p)).collect(),
-            dirs: args
-                .game_dirs
-                .iter()
-                .map(|d| {
-                    let d = procs::normalize(d.trim_end_matches(['/', '\\']));
-                    format!("{d}/")
-                })
-                .collect(),
+            dirs: args.game_dirs.iter().map(|d| dir_prefix(d)).collect(),
         }
+    }
+
+    /// Adds a folder the game is in now, which may have moved (or a second version of it been
+    /// installed) since the shortcut was made.
+    fn add_dir(&mut self, dir: &str) {
+        let dir = dir_prefix(dir);
+        if !self.dirs.contains(&dir) {
+            self.dirs.push(dir);
+        }
+    }
+
+    /// Whether this is in the folder of another version of the game: `World of Warcraft/_retail_`
+    /// when the game is in `World of Warcraft/_forever_`. Those share their exe's name.
+    fn other_version(&self, path: &str) -> bool {
+        self.dirs.iter().any(|d| {
+            let d = d.trim_end_matches('/');
+            d.rsplit_once('/').is_some_and(|(parent, version)| {
+                is_version_dir(version)
+                    && path
+                        .strip_prefix(parent)
+                        .and_then(|p| p.strip_prefix('/'))
+                        .and_then(|p| p.split_once('/'))
+                        .is_some_and(|(other, _)| is_version_dir(other))
+            })
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -158,13 +201,14 @@ impl GameMatcher {
     }
 
     fn is_game(&self, p: &Proc) -> bool {
-        if self.names.contains(&p.name) {
-            return true;
+        let named = self.names.contains(&p.name);
+        let Some(path) = &p.path else {
+            return named;
+        };
+        if self.dirs.iter().any(|d| path.starts_with(d)) {
+            return named || !NOT_THE_GAME.iter().any(|n| p.name.contains(n));
         }
-        p.path.as_ref().is_some_and(|path| {
-            self.dirs.iter().any(|d| path.starts_with(d))
-                && !NOT_THE_GAME.iter().any(|n| p.name.contains(n))
-        })
+        named && !self.other_version(path)
     }
 
     fn find(&self) -> Option<Proc> {
@@ -356,26 +400,31 @@ impl Launch {
         }
     }
 
-    fn bnet_ready(&self) -> bool {
-        #[cfg(windows)]
-        {
-            procs::has_window(&bnet_pids())
-        }
-        #[cfg(not(windows))]
-        {
-            !bnet_pids().is_empty()
+    /// Battle.net's record of installed games, for where the game is and how its update is doing.
+    fn product_db(&self) -> Option<PathBuf> {
+        if cfg!(windows) {
+            Some(bnet::product_db_path(None))
+        } else {
+            Some(bnet::product_db_path(Some(&self.wineprefix()?)))
         }
     }
 }
 
 // --- The run itself ---------------------------------------------------------------------------
 
-/// Claims the lock file, or returns the PID of the run that holds it. Creating the file only if
+/// The run that holds the lock: its PID, and the launch code of its game.
+#[derive(Debug, PartialEq)]
+struct Holder {
+    pid: u32,
+    code: Option<String>,
+}
+
+/// Claims the lock file for a game, or returns the run that holds it. Creating the file only if
 /// it doesn't exist makes checking and claiming one step, so two runs started at the same moment
 /// can't both get through. A lock left by a hard-killed run (its PID gone, or reused by some
 /// other program) is cleared and claimed. If the lock can't be written at all, the run goes ahead
 /// unguarded rather than failing.
-fn take_lock(lock: &std::path::Path) -> Result<(), u32> {
+fn take_lock(lock: &std::path::Path, code: &str) -> Result<(), Holder> {
     for _ in 0..3 {
         match std::fs::OpenOptions::new()
             .write(true)
@@ -383,18 +432,21 @@ fn take_lock(lock: &std::path::Path) -> Result<(), u32> {
             .open(lock)
         {
             Ok(mut f) => {
-                let _ = write!(f, "{}", std::process::id());
+                let _ = write!(f, "{}\n{code}", std::process::id());
                 return Ok(());
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let holder = std::fs::read_to_string(lock)
-                    .ok()
-                    .and_then(|t| t.trim().parse::<u32>().ok());
+                let text = std::fs::read_to_string(lock).unwrap_or_default();
+                let mut lines = text.lines();
+                let holder = lines.next().and_then(|t| t.trim().parse::<u32>().ok());
                 if let Some(pid) = holder
                     && pid != std::process::id()
                     && procs::pid_mentions(pid, crate::EXE_STEM)
                 {
-                    return Err(pid);
+                    return Err(Holder {
+                        pid,
+                        code: lines.next().map(str::to_string),
+                    });
                 }
                 // Stale, or still being written by a run that started a moment ago: give that
                 // run a moment, then treat the lock as stale.
@@ -419,7 +471,7 @@ pub fn run(args: RunArgs) -> i32 {
 
     // Single-instance guard: if another run is going (Play pressed twice), exit before touching
     // the log so the second run can't rotate away the one the first is still writing.
-    if let Err(pid) = take_lock(&lock) {
+    if let Err(Holder { pid, code }) = take_lock(&lock, &args.code) {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
@@ -430,6 +482,25 @@ pub fn run(args: RunArgs) -> i32 {
                 "[{}] Another instance (PID {pid}) is already running - exiting",
                 crate::time::hms()
             );
+        }
+        // Play pressed twice needs no answer, but a different game does: nothing else would say
+        // why it isn't starting.
+        if let Some(code) = code
+            && !code.eq_ignore_ascii_case(&args.code)
+            && !args.no_popup
+        {
+            let (game, running) = (game_name(&args.code), game_name(&code));
+            let screen = Screen {
+                headline: format!("{running} is still open"),
+                detail: format!("Quit it first, then press Play on {game} again."),
+                game,
+                buttons: vec![Button::Close],
+                ..Default::default()
+            };
+            let mut status = Status::new(!args.no_status);
+            if status.ask(&screen, UNANSWERED).is_none() {
+                show_error(&format!("{}. {}", screen.headline, screen.detail));
+            }
         }
         return 1;
     }
@@ -460,27 +531,76 @@ pub fn run(args: RunArgs) -> i32 {
         std::process::exit(143);
     });
 
-    let (code, failure) = match launch_and_wait(&args) {
-        Ok(()) => (0, None),
-        Err(Failure::NeverAppeared(msg)) => (2, Some(msg)),
-        Err(Failure::Error(e)) => (1, Some(format!("ERROR: {e:#}"))),
+    let game = game_name(&args.code);
+    let mut status = Status::new(!args.no_status);
+    let mut session = None;
+    let (code, failure) = loop {
+        let (code, headline, msg) = match launch_and_wait(&args, &game, &mut session, &mut status) {
+            Ok(()) => break (0, None),
+            Err(Failure::Cancelled) => {
+                log("Cancelled");
+                break (0, None);
+            }
+            Err(Failure::GaveUp(headline, msg)) => (2, headline, msg),
+            Err(Failure::Error(e)) => (
+                1,
+                "Battle.net didn't start".to_string(),
+                format!("ERROR: {e:#}"),
+            ),
+        };
+        log(&format!("{headline}. {msg}"));
+        if args.no_popup {
+            break (code, None);
+        }
+        let screen = Screen {
+            game: game.clone(),
+            headline: headline.clone(),
+            detail: msg.clone(),
+            buttons: vec![Button::Retry, Button::Close],
+            ..Default::default()
+        };
+        // Battle.net is left open meanwhile, so an update it's busy with carries on.
+        match status.ask(&screen, UNANSWERED) {
+            Some(Button::Retry) => log("Trying again"),
+            Some(_) => break (code, None),
+            None => break (code, Some(format!("{headline}.\n\n{msg}"))),
+        }
     };
-    if let Some(msg) = &failure {
-        log(msg);
-    }
+    status.close();
     cleanup();
+    // Once Battle.net is closed, Steam's launch chain ends (Linux); wait for it briefly so Steam
+    // sees a clean exit.
+    if let Some(mut child) = session.and_then(|s: Session| s.bnet_child) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while code == 0 && Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
     // After cleanup, so Battle.net is already closed while the message is up.
-    if let Some(msg) = failure
-        && !args.no_popup
-    {
+    if let Some(msg) = failure {
         show_error(&msg);
     }
     log(&format!("Exit code {code}"));
     code
 }
 
+/// How long a message that needs an answer stays up. Until then Steam shows the game as running.
+const UNANSWERED: Duration = Duration::from_secs(10 * 60);
+
+fn game_name(code: &str) -> String {
+    bnet::catalog()
+        .into_iter()
+        .find(|g| g.code.eq_ignore_ascii_case(code))
+        .map_or_else(|| code.to_string(), |g| g.name)
+}
+
 enum Failure {
-    NeverAppeared(String),
+    Cancelled,
+    /// What went wrong in a few words, and what to do about it.
+    GaveUp(String, String),
     Error(anyhow::Error),
 }
 
@@ -490,113 +610,82 @@ impl From<anyhow::Error> for Failure {
     }
 }
 
-fn launch_and_wait(args: &RunArgs) -> Result<(), Failure> {
-    let matcher = GameMatcher::new(args);
+/// What's kept when the player tries again.
+struct Session {
+    launch: Launch,
+    bnet_child: Option<std::process::Child>,
+}
+
+fn launch_and_wait(
+    args: &RunArgs,
+    game: &str,
+    session: &mut Option<Session>,
+    status: &mut Status,
+) -> Result<(), Failure> {
+    let mut matcher = GameMatcher::new(args);
     if matcher.is_empty() {
         return Err(anyhow::anyhow!(
             "Give the game's --process name or --game-dir, e.g. --code WoWF --process Wow"
         )
         .into());
     }
+    let session = match session {
+        Some(s) => s,
+        None => {
+            let launch = Launch::new(args)?;
+            if let Ok(mut c) = CLEANUP.lock()
+                && let Some(c) = c.as_mut()
+            {
+                c.wineprefix = launch.wineprefix();
+                c.wineserver = launch.wineserver();
+                if !cfg!(windows) {
+                    match &c.wineserver {
+                        Some(ws) => log(&format!("wineserver: {}", ws.display())),
+                        None => log(
+                            "No wineserver found - the last-resort Wine session teardown on exit will be skipped",
+                        ),
+                    }
+                }
+            }
+            session.insert(Session {
+                launch,
+                bnet_child: None,
+            })
+        }
+    };
+    let product_db = session.launch.product_db();
+    let installs = || {
+        product_db
+            .as_deref()
+            .map(|db| bnet::installs_for(&args.code, db))
+            .unwrap_or_default()
+    };
+    for install in installs() {
+        matcher.add_dir(&install.game_dir());
+    }
     log(&format!(
         "Launch code: {} | Game: {}",
         args.code,
         matcher.describe()
     ));
-    let launch = Launch::new(args)?;
-    if let Ok(mut c) = CLEANUP.lock()
-        && let Some(c) = c.as_mut()
-    {
-        c.wineprefix = launch.wineprefix();
-        c.wineserver = launch.wineserver();
-        if !cfg!(windows) {
-            match &c.wineserver {
-                Some(ws) => log(&format!("wineserver: {}", ws.display())),
-                None => log(
-                    "No wineserver found - the last-resort Wine session teardown on exit will be skipped",
-                ),
-            }
-        }
-    }
 
-    let (max_wait, settle) = if cfg!(windows) { (20, 3) } else { (30, 8) };
-    let max_wait = args.bnet_max_wait.unwrap_or(max_wait);
-    let settle = args.settle_delay.unwrap_or(settle);
-
-    let mut bnet_child = None;
-    // 0. If the game is already running (started by hand, or Play pressed again), leave
-    //    Battle.net alone and just track the running game.
-    let mut game = matcher.find();
-    if let Some(g) = &game {
-        log(&format!(
-            "Game already running ({} PID {}) - skipping Battle.net restart",
-            g.name, g.pid
-        ));
-    } else {
-        // 1. Restart Battle.net from here so the game becomes a descendant of the Steam launch.
-        stop_bnet(
-            launch.wineprefix().as_deref(),
-            launch.wineserver().as_deref(),
-        );
-        if !cfg!(windows) {
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        set_started_bnet();
-        bnet_child = launch
-            .start_bnet()
-            .map_err(|e| anyhow::anyhow!("Could not start Battle.net: {e}"))?;
-
-        // 2. Wait for Battle.net to be up (up to max_wait), then let it settle.
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(max_wait) && !launch.bnet_ready() {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        if launch.bnet_ready() {
+    // If the game is already running (started by hand, or Play pressed again), leave Battle.net
+    // alone and just track the running game.
+    let mut g = match matcher.find() {
+        Some(g) => {
             log(&format!(
-                "Battle.net up after {:.1}s",
-                started.elapsed().as_secs_f32()
+                "Game already running ({} PID {}) - skipping Battle.net restart",
+                g.name, g.pid
             ));
-        } else {
-            log(&format!(
-                "Battle.net not seen after {max_wait}s, continuing anyway"
-            ));
+            g
         }
-        std::thread::sleep(Duration::from_secs(settle));
-
-        // 3. Send the launch command, and resend it every retry_after seconds until the game
-        //    appears, so a silently ignored first attempt costs one interval, not the timeout.
-        log("Sending launch command");
-        launch.send_launch(&args.code);
-        let deadline = Instant::now() + Duration::from_secs(args.startup_wait);
-        let mut next_retry = Instant::now() + Duration::from_secs(args.retry_after.max(1));
-        while game.is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_secs(1));
-            game = matcher.find();
-            if game.is_none() && Instant::now() >= next_retry {
-                log("Game not seen yet, resending launch command");
-                launch.send_launch(&args.code);
-                next_retry = Instant::now() + Duration::from_secs(args.retry_after.max(1));
-            }
-        }
-    }
-
-    let Some(mut g) = game else {
-        // A pending patch is by far the most common cause: Battle.net shows "Update" instead of
-        // "Play" and quietly ignores the launch command, so say that first.
-        return Err(Failure::NeverAppeared(format!(
-            "The game didn't start within {}s.\n\n\
-             Most likely Battle.net is downloading an update for it: open Battle.net, let the \
-             update finish, then press Play in Steam again.\n\n\
-             If there's no update, the launch code ({}) may be wrong for this game, or the game \
-             may need longer to start: raise its startup wait under Advanced in \
-             bnet-steam-launcher, then save.",
-            args.startup_wait, args.code
-        )));
+        None => start_game(args, game, session, &mut matcher, &installs, status)?,
     };
+    status.close();
 
-    // 4. Stay alive until the game exits so Steam keeps the in-game status. If it comes back
-    //    within relaunch_grace seconds (self-restart after a patch, launcher stub handoff), keep
-    //    waiting on the new process instead of closing Battle.net under it.
+    // Stay alive until the game exits so Steam keeps the in-game status. If it comes back within
+    // relaunch_grace seconds (self-restart after a patch, launcher stub handoff), keep waiting on
+    // the new process instead of closing Battle.net under it.
     loop {
         log(&format!(
             "Game running ({} PID {}), waiting for exit",
@@ -615,29 +704,207 @@ fn launch_and_wait(args: &RunArgs) -> Result<(), Failure> {
                 log(&format!("Game came back as {} PID {}", b.name, b.pid));
                 g = b;
             }
-            None => break,
+            None => return Ok(()),
         }
+    }
+}
+
+/// Starts Battle.net and has it launch the game, telling the player what's going on. Returns the
+/// game once it's running.
+fn start_game(
+    args: &RunArgs,
+    game: &str,
+    session: &mut Session,
+    matcher: &mut GameMatcher,
+    installs: &dyn Fn() -> Vec<bnet::Install>,
+    status: &mut Status,
+) -> Result<Proc, Failure> {
+    let mut phase = Phase::StartingBnet;
+    status.show(&screen(game, phase));
+
+    // Restart Battle.net from here so the game becomes a descendant of the Steam launch. When
+    // trying again, the one started from here may still be up.
+    let ours = session.bnet_child.is_some() && !bnet_pids().is_empty();
+    if !ours {
+        let wine_session = !cfg!(windows) && procs::any_named(&["wineserver"]);
+        if wine_session || !bnet_pids().is_empty() {
+            stop_bnet(
+                session.launch.wineprefix().as_deref(),
+                session.launch.wineserver().as_deref(),
+            );
+            if !cfg!(windows) {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        set_started_bnet();
+        session.bnet_child = session
+            .launch
+            .start_bnet()
+            .map_err(|e| anyhow::anyhow!("Could not start Battle.net: {e}"))?;
     }
 
-    // Linux: once Battle.net is closed, Steam's launch chain ends; wait for it briefly so Steam
-    // sees a clean exit.
-    cleanup();
-    if let Some(mut child) = bnet_child {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                break;
+    let secs = Duration::from_secs;
+    let (max_wait, blind) = if cfg!(windows) { (20, 3) } else { (30, 8) };
+    let mut flow = Flow::new(Timing {
+        bnet_max_wait: secs(args.bnet_max_wait.unwrap_or(max_wait)),
+        settle: secs(args.settle_delay.unwrap_or(3)),
+        settle_blind: secs(args.settle_delay.unwrap_or(blind)),
+        retry_after: secs(args.retry_after.max(1)),
+        startup_wait: secs(args.startup_wait),
+    });
+    let started = Instant::now();
+    let mut windows = procs::BnetWindows::default();
+    let mut update = None;
+    let mut update_read: Option<Instant> = None;
+    let mut hidden = false;
+    let mut bnet_gone: Option<Instant> = None;
+    let mut commands = 0;
+    loop {
+        if let Some(g) = matcher.find() {
+            return Ok(g);
+        }
+        if update_read.is_none_or(|t| t.elapsed() >= secs(2)) {
+            update_read = Some(Instant::now());
+            let found = installs();
+            for install in &found {
+                matcher.add_dir(&install.game_dir());
             }
-            std::thread::sleep(Duration::from_millis(250));
+            update = found
+                .iter()
+                .find_map(|i| i.state.as_ref().and_then(bnet::ProductState::update));
+        }
+        let pids = bnet_pids();
+        let seen = Seen {
+            bnet: !pids.is_empty(),
+            windows: windows.look(&pids),
+            // Its records can be old until Battle.net is up and has checked for itself.
+            update: update.filter(|_| !pids.is_empty()),
+        };
+        let step = flow.tick(started.elapsed(), &seen);
+        if std::mem::discriminant(&step.phase) != std::mem::discriminant(&phase) {
+            log(&format!(
+                "{:?} after {:.1}s",
+                step.phase,
+                started.elapsed().as_secs_f32()
+            ));
+        }
+        phase = step.phase;
+        if let Some(why) = step.gave_up {
+            let (headline, msg) = explain(why, game, args);
+            return Err(Failure::GaveUp(headline, msg));
+        }
+        if step.send {
+            commands += 1;
+            log(&format!("Sending launch command ({commands})"));
+            session.launch.send_launch(&args.code);
+        }
+
+        if hidden {
+            // Closing the Battle.net they asked to see means they're done, not that it should be
+            // opened again. It does close for a moment when it updates itself.
+            if seen.bnet {
+                bnet_gone = None;
+            } else if bnet_gone.get_or_insert_with(Instant::now).elapsed() > secs(20) {
+                log("Battle.net was closed");
+                return Err(Failure::Cancelled);
+            }
+        } else {
+            status.show(&screen(game, phase));
+        }
+        // Buttons are answered quickly; everything else is looked at once a second.
+        let next = Instant::now() + secs(1);
+        while Instant::now() < next {
+            match status.pressed() {
+                Some(Button::Show) => {
+                    log("Showing Battle.net");
+                    status.close();
+                    hidden = true;
+                }
+                Some(_) => return Err(Failure::Cancelled),
+                None => {}
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
-    Ok(())
+}
+
+/// What the status screen says at each point.
+fn screen(game: &str, phase: Phase) -> Screen {
+    let (headline, detail, progress, buttons) = match phase {
+        Phase::StartingBnet => (
+            "Starting Battle.net".to_string(),
+            "This can take a moment.".to_string(),
+            None,
+            vec![Button::Cancel],
+        ),
+        Phase::SignIn => (
+            "Sign in to Battle.net".to_string(),
+            "The game starts by itself once you're signed in.".to_string(),
+            None,
+            vec![Button::Show, Button::Cancel],
+        ),
+        Phase::Updating(p) => (
+            format!("Updating {game}"),
+            match p {
+                Some(p) => format!(
+                    "{:.0}% done. The game starts by itself when it's finished.",
+                    (p * 100.0).floor()
+                ),
+                None => "The game starts by itself when it's finished.".to_string(),
+            },
+            p,
+            vec![Button::Show, Button::Cancel],
+        ),
+        Phase::StartingGame => (
+            format!("Starting {game}"),
+            "Waiting for Battle.net to open the game.".to_string(),
+            None,
+            vec![Button::Show, Button::Cancel],
+        ),
+    };
+    Screen {
+        game: game.to_string(),
+        headline,
+        detail,
+        busy: phase != Phase::SignIn,
+        // Whole percents, so the screen only changes when what it says does.
+        progress: progress.map(|p| (p * 100.0).floor() / 100.0),
+        buttons,
+    }
+}
+
+fn explain(why: GaveUp, game: &str, args: &RunArgs) -> (String, String) {
+    match why {
+        GaveUp::NoBattleNet => (
+            "Battle.net didn't start".into(),
+            "Try again. If it keeps happening, open Battle.net on its own to see what's wrong."
+                .into(),
+        ),
+        GaveUp::NotSignedIn => (
+            "Battle.net is waiting for you to sign in".into(),
+            "Try again and choose Show Battle.net to sign in.".into(),
+        ),
+        GaveUp::UpdateStuck => (
+            format!("The update of {game} isn't moving"),
+            "Open Battle.net to see what it's waiting for, then press Play again.".into(),
+        ),
+        GaveUp::NoGame => (
+            format!("{game} didn't start"),
+            format!(
+                "Battle.net didn't open it within {}s. It may need an update: open Battle.net and \
+                 look for an Update button. Otherwise the game may need longer (raise its startup \
+                 wait under Advanced in bnet-steam-launcher), or its launch code ({}) is wrong.",
+                args.startup_wait, args.code
+            ),
+        ),
+    }
 }
 
 // --- Telling the user about a failure ---------------------------------------------------------
 
 /// Windows: an error box that closes itself after 30 seconds, so one hidden behind Big Picture
-/// can't leave Steam stuck on "In-game". Linux: a desktop notification (Desktop Mode only).
+/// can't leave Steam stuck on "In-game". Linux: a desktop notification (Desktop Mode only). Only
+/// used when the status screen can't be shown.
 fn show_error(msg: &str) {
     let text = format!("{msg}\n\nLog: {}", log_path().display());
     #[cfg(windows)]
@@ -680,6 +947,7 @@ mod tests {
             startup_wait: 120,
             relaunch_grace: 10,
             no_popup: true,
+            no_status: true,
             command: Vec::new(),
         }
     }
@@ -698,14 +966,14 @@ mod tests {
             std::env::temp_dir().join(format!("bnet-launcher-test-{}.lock", std::process::id()));
         // A PID that can't be running, as left behind by a hard-killed run.
         std::fs::write(&lock, "4294967290").unwrap();
-        assert_eq!(take_lock(&lock), Ok(()));
+        assert_eq!(take_lock(&lock, "WoWF"), Ok(()));
         assert_eq!(
             std::fs::read_to_string(&lock).unwrap(),
-            std::process::id().to_string()
+            format!("{}\nWoWF", std::process::id())
         );
         // An empty lock (a crash right after creating it) is reclaimed too.
         std::fs::write(&lock, "").unwrap();
-        assert_eq!(take_lock(&lock), Ok(()));
+        assert_eq!(take_lock(&lock, "WoWF"), Ok(()));
         std::fs::remove_file(&lock).unwrap();
     }
 
@@ -758,5 +1026,22 @@ mod tests {
             "x.exe",
             Some("o:/blizzard/world of warcraft 2/x.exe")
         )));
+    }
+
+    #[test]
+    fn versions_sharing_a_folder_are_told_apart() {
+        let base = "O:/Blizzard/World of Warcraft";
+        let wow = |version: &str| proc("wow.exe", Some(&format!("{base}/{version}/Wow.exe")));
+        let mut m = GameMatcher::new(&args(&["Wow"], &[&format!("{base}/_forever_")]));
+        assert!(m.is_game(&wow("_forever_")));
+        assert!(!m.is_game(&wow("_retail_")));
+        // A version installed after the shortcut was made is in Battle.net's records.
+        m.add_dir(&format!("{base}/_forever_beta_"));
+        assert!(m.is_game(&wow("_forever_beta_")));
+        // A game that moved is still found by name.
+        assert!(m.is_game(&proc("wow.exe", Some("d:/wow/wow.exe"))));
+        // Shortcuts made before versions were told apart keep working.
+        let old = GameMatcher::new(&args(&["Wow"], &[base]));
+        assert!(old.is_game(&wow("_forever_")));
     }
 }

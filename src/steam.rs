@@ -1,6 +1,7 @@
 //! Steam side: finding Steam, its accounts, reading/writing non-Steam shortcuts, and (on Linux)
 //! the per-shortcut Proton setting.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -92,6 +93,16 @@ impl SteamInstall {
             }
         }
         out
+    }
+
+    /// Linux: whether removing this shortcut could take something with it: Steam deletes a removed
+    /// shortcut's Proton prefix, and Battle.net or its installer has been run in this one.
+    pub fn has_prefix(&self, appid: u32) -> bool {
+        !cfg!(windows)
+            && self.library_folders().iter().any(|lib| {
+                lib.join(format!("steamapps/compatdata/{appid}/pfx/drive_c"))
+                    .is_dir()
+            })
     }
 
     pub fn accounts(&self) -> Vec<Account> {
@@ -511,15 +522,26 @@ const COMPAT_PATH: &[&str] = &[
     "CompatToolMapping",
 ];
 
-/// The compatibility tool (Proton version) Steam has set for an app ID, if any.
-pub fn compat_tool(config_vdf: &Path, appid: u32) -> Option<String> {
+/// The compatibility tool (Proton version) Steam has set for each app ID. ID 0 is the one it uses
+/// for everything else. None if Steam's settings can't be read.
+pub fn compat_tools(config_vdf: &Path) -> Option<HashMap<u32, String>> {
     let node = vdf_text::parse(&std::fs::read_to_string(config_vdf).ok()?).ok()?;
-    let entry = node.get_path(COMPAT_PATH)?.get(&appid.to_string())?;
-    entry
-        .get("name")
-        .and_then(Node::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let entries = node.get_path(COMPAT_PATH).map_or(&[][..], Node::entries);
+    Some(
+        entries
+            .iter()
+            .filter_map(|(appid, entry)| {
+                let name = entry.get("name").and_then(Node::as_str)?;
+                Some((appid.parse().ok()?, name.to_string()))
+            })
+            .filter(|(_, name)| !name.is_empty())
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+fn compat_tool(config_vdf: &Path, appid: u32) -> Option<String> {
+    compat_tools(config_vdf)?.remove(&appid)
 }
 
 /// Sets (`Some`) or clears (`None`) the compatibility tool for each given app ID.
@@ -535,7 +557,8 @@ pub fn set_compat_tools(config_vdf: &Path, changes: &[(u32, Option<String>)]) ->
         vdf_text::parse(&text).with_context(|| format!("reading {}", config_vdf.display()))?;
     if vdf_text::serialize(&original) != text {
         bail!(
-            "{} isn't in the layout this app can safely rewrite, so it was left alone.              Set each new shortcut's Proton version yourself: Properties > Compatibility.",
+            "{} isn't in the layout this app can safely rewrite, so it was left alone. \
+             Set each new shortcut's Proton version yourself: Properties > Compatibility.",
             config_vdf.display()
         );
     }

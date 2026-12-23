@@ -1,6 +1,8 @@
 //! Process lookups. Game and Battle.net processes are described by their Windows exe path, on
 //! Windows natively and on Linux as seen through Wine.
 
+use crate::flow::Windows;
+
 #[derive(Clone, Debug)]
 pub struct Proc {
     pub pid: u32,
@@ -292,16 +294,126 @@ pub fn stop(pids: &[u32], force: bool) {
     }
 }
 
-/// Whether any of these processes has a visible top-level window (Battle.net's UI is up).
+/// Looks up Battle.net's windows by title, to tell its login window from the main one.
+#[derive(Default)]
+pub struct BnetWindows {
+    #[cfg(not(windows))]
+    x11: Option<(x11rb::rust_connection::RustConnection, usize)>,
+}
+
+impl BnetWindows {
+    #[cfg(windows)]
+    pub fn look(&mut self, pids: &[u32]) -> Windows {
+        sort_titles(window_titles(pids))
+    }
+
+    /// Linux: through the X server Proton shows windows on. Under gamescope that's the game's own.
+    #[cfg(not(windows))]
+    pub fn look(&mut self, _pids: &[u32]) -> Windows {
+        if self.x11.is_none() {
+            self.x11 = x11rb::connect(None).ok();
+        }
+        let Some((conn, screen)) = &self.x11 else {
+            return Windows::default();
+        };
+        match wine_window_titles(conn, *screen) {
+            Ok(titles) => sort_titles(titles),
+            Err(_) => {
+                self.x11 = None;
+                Windows::default()
+            }
+        }
+    }
+}
+
+fn sort_titles(titles: Vec<String>) -> Windows {
+    let mut w = Windows {
+        known: true,
+        ..Default::default()
+    };
+    for title in titles {
+        let title = title.trim().to_lowercase();
+        if title == "battle.net" || title == "blizzard battle.net" {
+            w.main = true;
+        } else if title.contains("battle.net")
+            && !["setup", "update", "install"]
+                .iter()
+                .any(|s| title.contains(s))
+        {
+            // "Battle.net Login", or its translation.
+            w.login = true;
+        }
+    }
+    w
+}
+
+/// The titles of the visible windows Wine programs have open.
+#[cfg(not(windows))]
+fn wine_window_titles(
+    conn: &x11rb::rust_connection::RustConnection,
+    screen: usize,
+) -> Result<Vec<String>, x11rb::errors::ReplyError> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, MapState};
+
+    let net_name = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
+    let mut titles = Vec::new();
+    // Window managers put a program's window inside one or two of their own.
+    let mut level = vec![conn.setup().roots[screen].root];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for parent in level {
+            // Any window can close while it's being looked at, so those are just skipped.
+            if let Ok(tree) = conn.query_tree(parent)?.reply() {
+                next.extend(tree.children);
+            }
+        }
+        for &window in &next {
+            let text = |property: u32| -> Result<String, x11rb::errors::ReplyError> {
+                let value = conn
+                    .get_property(false, window, property, AtomEnum::ANY, 0, 256)?
+                    .reply();
+                Ok(value.map_or_else(
+                    |_| String::new(),
+                    |v| String::from_utf8_lossy(&v.value).into_owned(),
+                ))
+            };
+            // Proton names the class after the Steam app, plain Wine after the exe.
+            let class = text(AtomEnum::WM_CLASS.into())?.to_ascii_lowercase();
+            if !class.contains("steam_app_")
+                && !class.contains("steam_proton")
+                && !class.contains(".exe")
+            {
+                continue;
+            }
+            let visible = conn
+                .get_window_attributes(window)?
+                .reply()
+                .is_ok_and(|a| a.map_state == MapState::VIEWABLE);
+            if visible {
+                let title = text(net_name)?;
+                titles.push(if title.is_empty() {
+                    text(AtomEnum::WM_NAME.into())?
+                } else {
+                    title
+                });
+            }
+        }
+        level = next;
+    }
+    Ok(titles)
+}
+
+/// The titles of these processes' visible top-level windows.
 #[cfg(windows)]
-pub fn has_window(pids: &[u32]) -> bool {
+fn window_titles(pids: &[u32]) -> Vec<String> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GW_OWNER, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     };
     struct Search<'a> {
         pids: &'a [u32],
-        found: bool,
+        titles: Vec<String>,
     }
     unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
         unsafe {
@@ -312,17 +424,22 @@ pub fn has_window(pids: &[u32]) -> bool {
                 && IsWindowVisible(hwnd) != 0
                 && GetWindow(hwnd, GW_OWNER).is_null()
             {
-                search.found = true;
-                return 0; // stop enumerating
+                let mut buf = [0u16; 256];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                let len = usize::try_from(len).unwrap_or(0);
+                search.titles.push(String::from_utf16_lossy(&buf[..len]));
             }
             1
         }
     }
-    let mut search = Search { pids, found: false };
+    let mut search = Search {
+        pids,
+        titles: Vec::new(),
+    };
     unsafe {
         EnumWindows(Some(visit), &mut search as *mut Search as LPARAM);
     }
-    search.found
+    search.titles
 }
 
 #[cfg(test)]
@@ -356,6 +473,20 @@ mod tests {
         assert_eq!(
             parse_wine_cmdline("C:\\a.exed\\b.exe"),
             Some(("b.exe".into(), "c:/a.exed/b.exe".into()))
+        );
+    }
+
+    #[test]
+    fn window_titles_tell_login_from_main() {
+        let look = |titles: &[&str]| {
+            let w = sort_titles(titles.iter().map(|t| t.to_string()).collect());
+            (w.main, w.login)
+        };
+        assert_eq!(look(&["", "Battle.net"]), (true, false));
+        assert_eq!(look(&["Battle.net Login"]), (false, true));
+        assert_eq!(
+            look(&["Battle.net Update", "World of Warcraft"]),
+            (false, false)
         );
     }
 

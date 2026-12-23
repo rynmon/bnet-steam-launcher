@@ -188,7 +188,10 @@ pub fn serialize(node: &Node) -> String {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
 }
 
 fn write_entries(entries: &[(String, Node)], depth: usize, out: &mut String) {
@@ -217,7 +220,7 @@ mod tests {
 
     #[test]
     fn parse_and_write() {
-        let text = "\"users\"\n{\n\t\"765\"\n\t{\n\t\t\"PersonaName\"\t\t\"A \\\"q\\\" b\"\n\t\t\"Path\"\t\t\"C:\\\\x\"\n\t}\n}\n";
+        let text = "\"users\"\n{\n\t\"765\"\n\t{\n\t\t\"PersonaName\"\t\t\"A \\\"q\\\" b\"\n\t\t\"Path\"\t\t\"C:\\\\x\"\n\t\t\"Lines\"\t\t\"a\\nb\\tc\"\n\t}\n}\n";
         let node = parse(text).unwrap();
         assert_eq!(
             node.get_path(&["users", "765", "PersonaName"])

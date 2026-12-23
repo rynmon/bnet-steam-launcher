@@ -43,6 +43,15 @@ pub(super) fn save(job: &SaveJob) -> anyhow::Result<Vec<String>> {
         .account
         .clone()
         .ok_or_else(|| anyhow::anyhow!("no Steam account selected"))?;
+    if !job.artwork_key.is_empty() {
+        // Before closing Steam, so a slow download doesn't keep it closed.
+        let games: Vec<_> = job.pending.add.iter().collect();
+        let path = account.shortcuts_path();
+        match setup::planned_ids(&path, job.env.as_ref(), &games) {
+            Ok(ids) => lines.extend(setup::fetch_artwork(&path, &ids, job.artwork_key)),
+            Err(e) => lines.push(format!("Artwork failed: {e:#}")),
+        }
+    }
     if job.restart_steam {
         job.steam.shutdown()?;
     }
@@ -59,20 +68,7 @@ pub(super) fn save(job: &SaveJob) -> anyhow::Result<Vec<String>> {
         None,
         true,
     )
-    .map(|applied| {
-        lines.extend(applied.lines);
-        if !job.artwork_key.is_empty() {
-            let grid = account.dir.join("config").join("grid");
-            for (appid, name) in &applied.added {
-                lines.push(
-                    match crate::artwork::fetch(name, *appid, &grid, job.artwork_key) {
-                        Ok(line) => line,
-                        Err(e) => format!("{name}: artwork failed: {e:#}"),
-                    },
-                );
-            }
-        }
-    });
+    .map(|applied| lines.extend(applied));
     // Start Steam again even if saving failed: it was only closed for the save.
     if job.restart_steam {
         job.steam.start()?;

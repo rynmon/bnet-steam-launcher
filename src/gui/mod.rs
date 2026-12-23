@@ -75,6 +75,7 @@ struct App {
     account: usize,
     envs: Vec<BnetEnv>,
     env: usize,
+    proton: setup::Proton,
     rows: Vec<GameRow>,
     shortcuts: Vec<ShortcutInfo>,
     shortcuts_error: Option<String>,
@@ -116,6 +117,7 @@ impl App {
             account: 0,
             envs: Vec::new(),
             env: 0,
+            proton: setup::Proton::default(),
             rows: Vec::new(),
             shortcuts: Vec::new(),
             shortcuts_error: None,
@@ -147,7 +149,13 @@ impl App {
             .unwrap_or_default();
         self.account = self.account.min(self.accounts.len().saturating_sub(1));
         self.envs = crate::bnet::find_bnet();
-        self.env = self.env.min(self.envs.len().saturating_sub(1));
+        let shortcuts = self
+            .accounts
+            .get(self.account)
+            .and_then(|a| Shortcuts::load(&a.shortcuts_path()).ok())
+            .map(|s| s.entries())
+            .unwrap_or_default();
+        self.env = setup::pick_env(&self.envs, &self.config, &shortcuts);
         self.reload();
     }
 
@@ -155,6 +163,11 @@ impl App {
     fn reload(&mut self) {
         let env = self.envs.get(self.env);
         self.rows = setup::game_rows(env, &self.config);
+        self.proton = self
+            .steam
+            .as_ref()
+            .map(|s| setup::Proton::load(s, env))
+            .unwrap_or_default();
         (self.shortcuts, self.shortcuts_error) = match self.accounts.get(self.account) {
             Some(a) => match Shortcuts::load(&a.shortcuts_path()) {
                 Ok(s) => (s.entries(), None),
@@ -185,7 +198,7 @@ impl App {
     /// Why a game's shortcut needs rewriting, if it does.
     fn outdated(&self, row: &GameRow) -> Option<&'static str> {
         let existing = self.ours(row)?;
-        setup::outdated(row, existing, self.envs.get(self.env))
+        setup::outdated(row, existing, self.envs.get(self.env), &self.proton)
             .or(self.app_outdated.then_some("app"))
     }
 
@@ -201,6 +214,12 @@ impl App {
             }
         }
         p
+    }
+
+    /// Whether a save or an app update is under way. Only one can be at a time: an update ends by
+    /// reopening the app, which would cut a save short with Steam closed.
+    fn busy(&self) -> bool {
+        self.working.is_some() || self.updating.is_some()
     }
 
     fn setting_changed(&self) -> bool {
@@ -225,6 +244,9 @@ impl App {
 
     /// Does the work in the background, so the window stays responsive while Steam restarts.
     fn run(&mut self, action: Action, restart_steam: bool) {
+        if self.busy() {
+            return;
+        }
         let Some(steam) = self.steam.clone() else {
             return;
         };
@@ -260,6 +282,9 @@ impl App {
 
     /// Downloads and installs the newer release in the background; `poll` restarts into it.
     fn start_update(&mut self) {
+        if self.busy() {
+            return;
+        }
         let Some(release) = self.newer.clone() else {
             return;
         };
@@ -376,6 +401,11 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll(ui.ctx());
+        // Closing now would leave Steam closed, or its files half changed.
+        if self.working.is_some() && ui.ctx().input(|i| i.viewport().close_requested()) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
@@ -383,7 +413,7 @@ impl eframe::App for App {
                 ui.heading("Battle.net games for Steam");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(self.working.is_none(), egui::Button::new("Refresh"))
+                        .add_enabled(!self.busy(), egui::Button::new("Refresh"))
                         .on_hover_text("Look for Steam, Battle.net and installed games again")
                         .clicked()
                     {

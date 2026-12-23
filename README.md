@@ -9,7 +9,7 @@
 
 Add your Battle.net games to Steam and play them from there — with Steam's **in-game status**, **overlay** and **Steam Input** working, on **Windows** and **SteamOS** (Steam Deck and Steam Machine).
 
-Open the app, tick your games, press **Save to Steam**. Each game gets its own Steam shortcut; pressing Play starts Battle.net, launches the game, and closes Battle.net again when you quit.
+Open the app, tick your games, press **Save to Steam**. Each game gets its own Steam shortcut; pressing Play starts Battle.net, launches the game, and closes Battle.net again when you quit. Until the game is up, a status screen says what's happening, in Game Mode too.
 
 Tested with **World of Warcraft: Forever** on Windows and on a Steam Deck. Other Battle.net games use the same mechanism — see [Launch codes](LAUNCH_CODES.md).
 
@@ -53,12 +53,24 @@ After the first run the app is in the application menu as **bnet-steam-launcher*
 
 - **Games:** installed games are listed and ticked if they're already in Steam. Tick to add, untick to remove — only shortcuts the app made are ever removed. Installed something new? Press **Refresh**. **Show games that aren't installed or aren't in the game list** reveals the rest, including installed games the app doesn't know (marked *launch code guessed*).
 - **Advanced** (under each ticked game): how long to wait for the game to start, how often to resend the launch command, how long to let Battle.net settle first, and how long to keep watching after the game exits. Leave them at their defaults unless a game needs it.
+- **Battle.net:** if you have more than one install (SteamOS), pick one at the top. The app remembers it.
 - **Options:**
   - **Close Battle.net when a game starts** — Battle.net's own "When I launch a game → Exit Battle.net completely" setting. Recommended on SteamOS. Battle.net has to be closed to change it.
   - **Artwork from SteamGridDB** — paste a free [SteamGridDB API key](https://www.steamgriddb.com/profile/preferences/api) and the app downloads a cover, wide cover, background and logo for each shortcut it adds. The artwork is made by the SteamGridDB community; anything you've already set is never replaced.
   - **Check for new versions** — the window shows a link when a newer release is out. It only asks GitHub for the latest release; nothing about you is sent.
   - **Open launch log** and **Copy details for a bug report** — for when something goes wrong.
   - **Uninstall…** — see below.
+
+### The status screen
+
+After you press Play, a full-screen page in Game Mode and Big Picture (a window on the desktop) shows where things are: **Starting Battle.net**, **Sign in to Battle.net**, **Updating** the game, or what went wrong. Use a controller (left/right, A, and B to cancel), the keyboard, a mouse or touch.
+
+- **Show Battle.net** closes the page so you can sign in or press Update. The game still starts by itself afterwards.
+- **Cancel** closes Battle.net and ends the launch.
+- **Try again** appears if the game didn't start.
+
+Signing in and updating don't count towards the startup wait, so neither gets cut short.
+
 ### Updating
 
 When a new version is out, the window says so. Press **Update now**: the app downloads it from GitHub, checks it against the release's published SHA-256 checksums (`SHA256SUMS`), replaces the installed copy the shortcuts run, and reopens. If the footer then shows **Update N**, press **Save to Steam** so those shortcuts get the new version's launch options.
@@ -77,18 +89,18 @@ Each shortcut runs the app's installed copy (`%LOCALAPPDATA%\bnet-launcher\bnet-
 bnet-launcher run --code WoWF --process Wow --process WowB --game-dir "O:/Blizzard/World of Warcraft"
 ```
 
-On SteamOS the shortcut's target is `Battle.net.exe` in the Proton prefix, and the launch options wrap Steam's own command: `STEAM_COMPAT_DATA_PATH=<prefix> <bnet-launcher> run ... -- %command%`. Each game shortcut shares the prefix Battle.net is installed in and uses the same Proton version.
+On SteamOS the shortcut's target is `Battle.net.exe` in the Proton prefix, and the launch options wrap Steam's own command: `STEAM_COMPAT_DATA_PATH=<prefix> <bnet-launcher> run ... -- %command%`. Each game shortcut shares the prefix Battle.net is installed in and uses the same Proton version; if you change the version on the "Battle.net" shortcut, the app offers to update the others to match.
 
 When you press Play, the launcher:
 
 1. Checks whether the game is already running. If it is, it leaves Battle.net alone and just keeps Steam's status up until the game exits.
 2. Otherwise closes any running Battle.net and starts it again from the Steam launch, so the game becomes part of it.
-3. Waits for Battle.net, then sends the launch command, resending it every few seconds until the game appears.
-4. Recognises the game by its process name **or** by anything started from its install folder (read from Battle.net's own records), so a renamed game exe can't cause repeated launches.
+3. Waits for Battle.net's main window, then sends the launch command, resending it every few seconds until the game appears. While Battle.net wants you to sign in it holds off, and while the game is updating (read from Battle.net's own records) it waits for that to finish.
+4. Recognises the game by its process name **or** by anything started from its install folder (read from Battle.net's own records), so a renamed game exe can't cause repeated launches. Versions installed side by side, like WoW and WoW Forever, are told apart by their own subfolder.
 5. Waits until the game exits. If it comes back within a few seconds (a self-restart after a patch), it keeps waiting.
-6. Closes Battle.net, which clears Steam's in-game status. On SteamOS, if anything is left over, it ends the whole Wine session for that prefix.
+6. Closes Battle.net, which clears Steam's in-game status. On SteamOS it then ends the whole Wine session for that prefix, so nothing is left over.
 
-If the game doesn't start, an error box (Windows) or notification (SteamOS Desktop Mode) explains the likely cause — usually a pending game update in Battle.net.
+If the game doesn't start, the status screen explains the likely cause. If that can't be shown, an error box (Windows) or notification (SteamOS Desktop Mode) does.
 
 You can edit the options in a shortcut's Launch Options:
 
@@ -99,18 +111,20 @@ You can edit the options in a shortcut's Launch Options:
 | `--game-dir` | | Game install folder; anything started from it counts as the game. Repeatable. At least one of `--process` / `--game-dir` is needed. |
 | `--bnet-exe` | auto-detect | Windows: path to `Battle.net.exe`. |
 | `--bnet-max-wait` | `20` (SteamOS `30`) | Seconds to wait for Battle.net before sending the launch code anyway. |
-| `--settle-delay` | `3` (SteamOS `8`) | Seconds to wait after Battle.net appears. Raise it if the first launch command is ignored. |
+| `--settle-delay` | `3` | Seconds to wait after Battle.net's main window appears (`8` after Battle.net starts, if its windows can't be seen on SteamOS). Raise it if the first launch command is ignored. |
 | `--retry-after` | `10` | Resend the launch code every this-many seconds until the game appears. |
-| `--startup-wait` | `120` | Give up if the game hasn't started after this many seconds. |
+| `--startup-wait` | `120` | Give up if the game hasn't started after this many seconds, not counting signing in and updating. |
 | `--relaunch-grace` | `10` | Seconds to keep watching after the game exits, in case it restarts itself. `0` disables. |
-| `--no-popup` | off | Don't show the error box / notification when a launch fails. |
+| `--no-popup` | off | Don't show a message when a launch fails. |
+| `--no-status` | off | Don't show the status screen. |
 
 Saving in the app rewrites the launch options, so prefer the **Advanced** settings there for the timings.
 
 ### Safety
 
 - Steam's shortcut file is backed up before every change (`shortcuts.vdf.bnet-launcher-<time>.bak` next to it, last five kept), and is only written while Steam is closed.
-- On SteamOS, Steam's settings file (`config.vdf`) is only changed if the app can read it and write it back exactly as it was; otherwise it's left alone and you're asked to set the shortcut's Proton version yourself.
+- On SteamOS, Steam's settings file (`config.vdf`) is only changed if the app can read it and write it back exactly as it was; otherwise it's left alone and you're asked to set the shortcut's Proton version yourself. The app keeps offering to update those shortcuts until they have one.
+- Uninstalling never removes the "Battle.net" shortcut while it has a Proton prefix, even if Battle.net itself isn't found.
 - Battle.net's settings file is backed up before the "close when a game starts" setting is changed.
 - A lock file stops two launches (Play pressed twice) from interfering with each other.
 
@@ -131,7 +145,7 @@ Add `--restart-steam` to let it close and restart Steam, and `--artwork` (to `ad
 
 ## Known limits
 
-- **WoW Retail and WoW Forever share an install folder.** If one is already running when you press Play on the other, the launcher treats the running one as the game and tracks it instead of starting the other.
+- **Only one game at a time.** Pressing Play on a second game while one is running tells you to quit the first.
 - **Games other than World of Warcraft: Forever are untested.** Their launch codes come from community sources, and process names for some are best guesses — the install-folder check usually covers a wrong name.
 - **Battle.net is closed when you start and quit a game**, which interrupts downloads in progress and means it isn't open for chat unless you open it yourself.
 - **Changing shortcuts needs Steam closed**, so on SteamOS it has to be done from Desktop Mode.
@@ -142,7 +156,7 @@ Add `--restart-steam` to let it close and restart Steam, and `--artwork` (to `ad
 |---|---|
 | "Windows protected your PC" when opening the app | It isn't code-signed. Click **More info → Run anyway**. |
 | "The game didn't start" | Usually Battle.net is downloading an update for the game: open Battle.net, let it finish, press Play in Steam again. If it keeps happening, raise the startup wait in the game's **Advanced** settings. |
-| Battle.net opens but the game doesn't start | Raise the settle delay in the game's **Advanced** settings (try 10–20 on SteamOS). |
+| Battle.net opens but the game doesn't start | Raise the settle delay in the game's **Advanced** settings (try 10–20). |
 | "Steam didn't exit within a minute" | Close Steam yourself (Steam → Exit), then save again. |
 | "Battle.net's setting wasn't changed" | Battle.net was open, and it overwrites its settings when it closes. Close Battle.net, then save again. |
 | A game is missing from the list | Install it in Battle.net, then press **Refresh**. Still missing? Tick "Show games that aren't installed or aren't in the game list". |

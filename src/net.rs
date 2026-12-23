@@ -26,6 +26,13 @@ fn curl() -> Command {
         "--location",
         "--retry",
         "2",
+        "--connect-timeout",
+        "15",
+        // Give up on a connection that has stalled (under 1 KB/s for 30 seconds).
+        "--speed-limit",
+        "1024",
+        "--speed-time",
+        "30",
         "--max-time",
         "300",
         "--user-agent",
