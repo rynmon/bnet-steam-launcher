@@ -40,14 +40,21 @@ pub fn game_rows(env: Option<&BnetEnv>, config: &Config) -> Vec<GameRow> {
         .iter()
         .map(|game| {
             let mine: Vec<&bnet::Install> = installs.iter().filter(|i| i.matches(game)).collect();
-            let mut game_dirs: Vec<String> = mine.iter().map(|i| i.install_path.clone()).collect();
-            game_dirs.dedup();
+            let mut game_dirs: Vec<String> = Vec::new();
+            for dir in mine.iter().map(|i| i.game_dir()) {
+                if !game_dirs.contains(&dir) {
+                    game_dirs.push(dir);
+                }
+            }
             GameRow {
                 name: game.name.clone(),
                 code: game.code.clone(),
                 processes: game.processes.clone(),
                 game_dirs,
-                icon: env.and_then(|e| mine.iter().find_map(|i| e.find_game_exe(i, Some(game)))),
+                // Steam on Linux can't take an icon from an .exe, so there's no point looking.
+                icon: env
+                    .filter(|_| cfg!(windows))
+                    .and_then(|e| mine.iter().find_map(|i| e.find_game_exe(i, Some(game)))),
                 installed: !mine.is_empty(),
                 status: game.status.clone(),
                 old_names: game.old_names.clone(),
@@ -64,7 +71,7 @@ pub fn game_rows(env: Option<&BnetEnv>, config: &Config) -> Vec<GameRow> {
             name: format!("{} (not in the game list)", install.uid),
             code: install.product_code.clone(),
             processes: Vec::new(),
-            game_dirs: vec![install.install_path.clone()],
+            game_dirs: vec![install.game_dir()],
             icon: None,
             installed: true,
             status: "guessed".into(),
@@ -74,6 +81,21 @@ pub fn game_rows(env: Option<&BnetEnv>, config: &Config) -> Vec<GameRow> {
     }
     rows.sort_by_key(|r| !r.installed);
     rows
+}
+
+/// Which Battle.net to use when several Proton prefixes have one: the one chosen in the window,
+/// else the one the existing shortcuts use, else the first.
+pub fn pick_env(envs: &[BnetEnv], config: &Config, shortcuts: &[ShortcutInfo]) -> usize {
+    let chosen = envs
+        .iter()
+        .position(|e| e.bnet_exe.as_os_str() == config.bnet_exe.as_str());
+    let in_use = || {
+        envs.iter().position(|e| {
+            let exe = quoted_path(&e.bnet_exe);
+            shortcuts.iter().any(|s| s.is_ours() && s.exe == exe)
+        })
+    };
+    chosen.or_else(in_use).unwrap_or(0)
 }
 
 // --- Where the launcher lives -----------------------------------------------------------------
@@ -343,6 +365,48 @@ pub fn prefix_owner(env: Option<&BnetEnv>) -> Option<u32> {
         .ok()
 }
 
+/// Linux: which Proton version each shortcut uses, against the one Battle.net's prefix uses.
+/// Everything in one prefix has to run with the same version, or each launch converts it back
+/// and forth.
+#[derive(Default)]
+pub struct Proton {
+    /// None if Steam's settings can't be read.
+    tools: Option<std::collections::HashMap<u32, String>>,
+    owner: Option<u32>,
+}
+
+impl Proton {
+    pub fn load(steam: &SteamInstall, env: Option<&BnetEnv>) -> Self {
+        if cfg!(windows) {
+            return Proton::default();
+        }
+        Proton {
+            tools: steam::compat_tools(&steam.config_vdf()),
+            owner: prefix_owner(env),
+        }
+    }
+
+    /// The version set for the shortcut Battle.net was installed through.
+    fn wanted(&self) -> Option<&String> {
+        self.tools.as_ref()?.get(&self.owner?)
+    }
+
+    /// Whether this shortcut's version is missing, or isn't the one Battle.net's prefix uses.
+    pub fn needs_setting(&self, appid: u32) -> bool {
+        let Some(tools) = &self.tools else {
+            return false;
+        };
+        if self.owner == Some(appid) {
+            return false;
+        }
+        match (self.wanted(), tools.get(&appid)) {
+            (Some(wanted), have) => have != Some(wanted),
+            // Without one of its own, a shortcut uses Steam's default for other titles, if set.
+            (None, have) => have.is_none() && !tools.contains_key(&0),
+        }
+    }
+}
+
 // --- Applying changes -------------------------------------------------------------------------
 
 /// Our shortcuts for a game row.
@@ -376,33 +440,31 @@ pub fn installed_copy_outdated() -> bool {
 }
 
 /// Why a game's existing shortcut (made by this app) should be rewritten, if it should: it was
-/// made by an older version, its settings changed, or it still has an old default name.
+/// made by an older version, its settings changed, it still has an old default name, or it uses a
+/// different Proton version from Battle.net.
 pub fn outdated(
     row: &GameRow,
     existing: &ShortcutInfo,
     env: Option<&BnetEnv>,
+    proton: &Proton,
 ) -> Option<&'static str> {
     if row.old_names.contains(&existing.name) {
         return Some("rename");
     }
     let launcher = installed_exe_path().ok()?;
     let expected = build_shortcut(row, &launcher, env).ok()?;
-    (expected.launch_options != existing.launch_options || expected.exe != existing.exe)
-        .then_some("settings")
-}
-
-/// What `apply` did: a line per change for the user, and the shortcuts it added or updated
-/// (app ID, name), e.g. to fetch artwork for.
-#[derive(Default)]
-pub struct Applied {
-    pub lines: Vec<String>,
-    pub added: Vec<(u32, String)>,
+    if expected.launch_options != existing.launch_options || expected.exe != existing.exe {
+        return Some("settings");
+    }
+    proton.needs_setting(existing.appid).then_some("proton")
 }
 
 /// Writes the changes to `shortcuts_path`. For a real Steam account (`real_account`), Steam must
 /// not be running (it would overwrite the changes when it exits), and on Linux the Proton setting
 /// of each shortcut is updated too. `launcher` overrides where shortcuts point (tests only);
-/// normally this executable is installed to its fixed place. Returns a line per change.
+/// normally this executable is installed to its fixed place. Returns a line per change. If only
+/// the Proton versions couldn't be set, that's one of the lines: the shortcuts are there, and stay
+/// listed as needing an update until each has a version, set here or in Steam.
 pub fn apply(
     steam: &SteamInstall,
     shortcuts_path: &Path,
@@ -410,7 +472,7 @@ pub fn apply(
     changes: &Changes,
     launcher: Option<&Path>,
     real_account: bool,
-) -> Result<Applied> {
+) -> Result<Vec<String>> {
     if real_account && SteamInstall::is_running() {
         bail!("Steam is running. Close it first, or it will overwrite the changes when it exits.");
     }
@@ -418,7 +480,6 @@ pub fn apply(
     let mut shortcuts = Shortcuts::load(path)?;
     let mut report = Vec::new();
     let mut compat_changes: Vec<(u32, Option<String>)> = Vec::new();
-    let mut added = Vec::new();
     let owner = prefix_owner(env);
 
     // Linux: once Battle.net's installer (run through the shortcut this app made) has installed
@@ -444,21 +505,26 @@ pub fn apply(
             Some(l) => l.to_path_buf(),
             None => install_self()?,
         };
-        // Linux: new shortcuts use the same Proton version as the one Battle.net was installed with.
-        let tool = owner
-            .and_then(|o| steam::compat_tool(&steam.config_vdf(), o))
+        // Linux: shortcuts use the same Proton version as the one Battle.net was installed with.
+        let proton = Proton::load(steam, env);
+        let tool = proton
+            .wanted()
+            .cloned()
             .unwrap_or_else(|| steam.best_proton());
+        let mut set_proton = |appid| {
+            let unknown = !cfg!(windows) && proton.tools.is_none();
+            if unknown || proton.needs_setting(appid) {
+                compat_changes.push((appid, Some(tool.clone())));
+            }
+        };
         for row in &changes.update {
-            shortcuts.upsert(&build_shortcut(row, &launcher, env)?);
+            set_proton(shortcuts.upsert(&build_shortcut(row, &launcher, env)?));
             report.push(format!("Updated {}", row.name));
         }
         for row in &changes.add {
             let shortcut = build_shortcut(row, &launcher, env)?;
             let appid = shortcuts.upsert(&shortcut);
-            added.push((appid, row.name.clone()));
-            if !cfg!(windows) && steam::compat_tool(&steam.config_vdf(), appid).is_none() {
-                compat_changes.push((appid, Some(tool.clone())));
-            }
+            set_proton(appid);
             report.push(format!("Added {}", row.name));
         }
     }
@@ -484,12 +550,45 @@ pub fn apply(
 
     shortcuts.save(path)?;
     if real_account && !cfg!(windows) {
-        steam::set_compat_tools(&steam.config_vdf(), &compat_changes)?;
+        report.extend(proton_warning(steam, &compat_changes));
     }
-    Ok(Applied {
-        lines: report,
-        added,
-    })
+    Ok(report)
+}
+
+/// Sets Proton versions; what went wrong, if something did, as a line for the user.
+fn proton_warning(steam: &SteamInstall, changes: &[(u32, Option<String>)]) -> Option<String> {
+    steam::set_compat_tools(&steam.config_vdf(), changes)
+        .err()
+        .map(|e| format!("The Proton versions weren't set: {e:#}"))
+}
+
+/// The app IDs games will have once added, without changing anything: artwork can be downloaded
+/// under them while Steam is still open.
+pub fn planned_ids(
+    shortcuts_path: &Path,
+    env: Option<&BnetEnv>,
+    rows: &[&GameRow],
+) -> Result<Vec<(u32, String)>> {
+    let launcher = installed_exe_path()?;
+    let mut shortcuts = Shortcuts::load(shortcuts_path)?;
+    rows.iter()
+        .map(|row| {
+            let appid = shortcuts.upsert(&build_shortcut(row, &launcher, env)?);
+            Ok((appid, row.name.clone()))
+        })
+        .collect()
+}
+
+/// Downloads artwork for shortcuts of the account whose shortcuts file this is. A line for each.
+pub fn fetch_artwork(shortcuts_path: &Path, games: &[(u32, String)], key: &str) -> Vec<String> {
+    let grid = shortcuts_path.with_file_name("grid");
+    games
+        .iter()
+        .map(|(appid, name)| {
+            crate::artwork::fetch(name, *appid, &grid, key)
+                .unwrap_or_else(|e| format!("{name}: artwork failed: {e:#}"))
+        })
+        .collect()
 }
 
 // --- Installing Battle.net ----------------------------------------------------------------------
@@ -558,12 +657,16 @@ pub fn uninstall(
     let mut shortcuts = Shortcuts::load(shortcuts_path)?;
     let owner = prefix_owner(env);
     let mut compat_changes = Vec::new();
+    let mut keep_installer = false;
     for s in shortcuts
         .entries()
         .into_iter()
         .filter(ShortcutInfo::is_ours)
     {
-        if Some(s.appid) == owner {
+        // The shortcut Battle.net was installed through still counts when Battle.net wasn't found:
+        // the install may be half done, or in another folder than usual.
+        if Some(s.appid) == owner || (s.is_installer() && steam.has_prefix(s.appid)) {
+            keep_installer |= s.is_installer();
             report.push(format!(
                 "Kept \"{}\": it holds the Proton prefix Battle.net and your games are installed in",
                 s.name
@@ -575,7 +678,7 @@ pub fn uninstall(
     }
     shortcuts.save(shortcuts_path)?;
     if !cfg!(windows) {
-        steam::set_compat_tools(&steam.config_vdf(), &compat_changes)?;
+        report.extend(proton_warning(steam, &compat_changes));
     }
 
     for f in menu_entry_files() {
@@ -596,7 +699,19 @@ pub fn uninstall(
             .and_then(|e| e.canonicalize().ok())
             .zip(dir.canonicalize().ok())
             .is_some_and(|(exe, dir)| exe.starts_with(dir));
-        if running_from_it && cfg!(windows) {
+        if keep_installer {
+            // The shortcut that was kept runs it.
+            for entry in std::fs::read_dir(&dir)?.flatten() {
+                if entry.file_name() != INSTALLER_NAME {
+                    std::fs::remove_file(entry.path())
+                        .with_context(|| format!("deleting {}", entry.path().display()))?;
+                }
+            }
+            report.push(format!(
+                "Deleted the app from {}, keeping Battle.net's installer for that shortcut",
+                dir.display()
+            ));
+        } else if running_from_it && cfg!(windows) {
             remove_after_exit(&dir)?;
             report.push(format!(
                 "{} will be deleted when you close this window",
@@ -701,6 +816,7 @@ mod tests {
         };
         let env = (!cfg!(windows)).then_some(&prefix);
         let current = build_shortcut(&row, &launcher, env).unwrap();
+        let proton = Proton::default();
         let existing = |name: &str, launch_options: &str| ShortcutInfo {
             appid: 1,
             name: name.into(),
@@ -709,14 +825,20 @@ mod tests {
         };
 
         assert_eq!(
-            outdated(&row, &existing(&row.name, &current.launch_options), env),
+            outdated(
+                &row,
+                &existing(&row.name, &current.launch_options),
+                env,
+                &proton
+            ),
             None
         );
         assert_eq!(
             outdated(
                 &row,
                 &existing(&row.name, "run --code WoWF --process Wow"),
-                env
+                env,
+                &proton
             ),
             Some("settings"),
             "made by an older version"
@@ -724,17 +846,32 @@ mod tests {
         let mut changed = row.clone();
         changed.settings.startup_wait = Some(300);
         assert_eq!(
-            outdated(&changed, &existing(&row.name, &current.launch_options), env),
+            outdated(
+                &changed,
+                &existing(&row.name, &current.launch_options),
+                env,
+                &proton
+            ),
             Some("settings"),
             "advanced settings changed"
         );
         assert_eq!(
-            outdated(&row, &existing("WoW Forever", &current.launch_options), env),
+            outdated(
+                &row,
+                &existing("WoW Forever", &current.launch_options),
+                env,
+                &proton
+            ),
             Some("rename")
         );
         // A name the user picked isn't an old default, so it's kept.
         assert_eq!(
-            outdated(&row, &existing("My WoW", &current.launch_options), env),
+            outdated(
+                &row,
+                &existing("My WoW", &current.launch_options),
+                env,
+                &proton
+            ),
             None
         );
     }
@@ -810,7 +947,7 @@ mod tests {
             },
         );
         assert_eq!(
-            applied.lines,
+            applied,
             ["Added World of Warcraft: Forever", "Added Hearthstone"]
         );
         let added = ours();
@@ -821,7 +958,6 @@ mod tests {
         assert_eq!(added[1].launch_options, expected.launch_options);
         assert_eq!(added[1].exe, expected.exe);
         assert!(added[1].launch_options.contains(&run_args(&wow)));
-        assert_eq!(applied.added[0], (wow_id, wow.name.clone()));
 
         // Change a game's settings: the same shortcut is rewritten in place.
         let mut slow = wow.clone();
@@ -846,7 +982,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(applied.lines, ["Removed Hearthstone"]);
+        assert_eq!(applied, ["Removed Hearthstone"]);
         assert_eq!(ours().len(), 1);
         let all = Shortcuts::load(&path).unwrap().entries();
         assert!(all.iter().any(|s| s.name == "Some Other Game"));
@@ -861,9 +997,9 @@ mod tests {
             },
         );
         assert!(
-            applied.lines[0].starts_with("Kept World of Warcraft"),
+            applied[0].starts_with("Kept World of Warcraft"),
             "{:?}",
-            applied.lines
+            applied
         );
         assert_eq!(ours().len(), 1);
 
@@ -875,5 +1011,142 @@ mod tests {
             .count();
         assert_eq!(backups, 4);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remembers_which_battlenet() {
+        let envs = [fake_bnet("1"), fake_bnet("2"), fake_bnet("3")];
+        let mut config = Config::default();
+        assert_eq!(pick_env(&envs, &config, &[]), 0);
+        let shortcut = ShortcutInfo {
+            appid: 1,
+            name: "WoW".into(),
+            exe: quoted_path(&envs[1].bnet_exe),
+            launch_options: "bnet-launcher run --code WoW".into(),
+        };
+        let shortcuts = [shortcut];
+        assert_eq!(
+            pick_env(&envs, &config, &shortcuts),
+            1,
+            "the one the shortcuts use"
+        );
+        config.bnet_exe = envs[2].bnet_exe.display().to_string();
+        assert_eq!(pick_env(&envs, &config, &shortcuts), 2, "the one chosen");
+    }
+
+    #[cfg(unix)]
+    mod linux {
+        use super::*;
+
+        /// Steam's settings with these Proton versions set.
+        fn settings(tools: &[(u32, &str)]) -> String {
+            let mut node = crate::vdf_text::parse("").unwrap();
+            let mut map = &mut node;
+            for key in [
+                "InstallConfigStore",
+                "Software",
+                "Valve",
+                "Steam",
+                "CompatToolMapping",
+            ] {
+                map = map.child_map(key);
+            }
+            for (appid, tool) in tools {
+                map.child_map(&appid.to_string())
+                    .set("name", crate::vdf_text::Node::Str(tool.to_string()));
+            }
+            crate::vdf_text::serialize(&node)
+        }
+
+        fn steam_with(name: &str, config_vdf: &str) -> (SteamInstall, PathBuf) {
+            let root =
+                std::env::temp_dir().join(format!("bnet-launcher-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("config")).unwrap();
+            std::fs::write(root.join("config/config.vdf"), config_vdf).unwrap();
+            let path = root.join("userdata/1/config/shortcuts.vdf");
+            (
+                SteamInstall {
+                    root,
+                    flatpak: false,
+                },
+                path,
+            )
+        }
+
+        fn add<'a>(row: &'a GameRow) -> Changes<'a> {
+            Changes {
+                add: vec![row],
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn proton_follows_battlenets_shortcut() {
+            let (steam, path) = steam_with("proton", &settings(&[(7, "GE-Proton10-1")]));
+            let env = fake_bnet("7");
+            let launcher = installed_exe_path().unwrap();
+            let row = wowf();
+            let save =
+                |c: &Changes| apply(&steam, &path, Some(&env), c, Some(&launcher), true).unwrap();
+            let state = || {
+                let entry = Shortcuts::load(&path).unwrap().entries().remove(0);
+                let proton = Proton::load(&steam, Some(&env));
+                outdated(&row, &entry, Some(&env), &proton)
+            };
+            save(&add(&row));
+            let id = Shortcuts::load(&path).unwrap().entries()[0].appid;
+            let tool = || steam::compat_tools(&steam.config_vdf()).unwrap()[&id].clone();
+            assert_eq!((tool().as_str(), state()), ("GE-Proton10-1", None));
+
+            // The player moves Battle.net to a newer version: the game has to follow.
+            std::fs::write(
+                steam.config_vdf(),
+                settings(&[(7, "GE-Proton11-1"), (id, "GE-Proton10-1")]),
+            )
+            .unwrap();
+            assert_eq!(state(), Some("proton"));
+            save(&Changes {
+                update: vec![&row],
+                ..Default::default()
+            });
+            assert_eq!((tool().as_str(), state()), ("GE-Proton11-1", None));
+            std::fs::remove_dir_all(&steam.root).unwrap();
+        }
+
+        #[test]
+        fn a_missing_proton_version_stays_to_be_fixed() {
+            // Laid out unlike Steam does it, so it must be left alone.
+            let odd = settings(&[(7, "GE-Proton10-1")]).replace('\t', "  ");
+            let (steam, path) = steam_with("odd", &odd);
+            let env = fake_bnet("7");
+            let launcher = installed_exe_path().unwrap();
+            let row = wowf();
+            let done = apply(&steam, &path, Some(&env), &add(&row), Some(&launcher), true).unwrap();
+            assert!(
+                done[1].contains("Proton versions weren't set"),
+                "{:?}",
+                done
+            );
+            let entry = Shortcuts::load(&path).unwrap().entries().remove(0);
+            let state = || outdated(&row, &entry, Some(&env), &Proton::load(&steam, Some(&env)));
+            assert_eq!(state(), Some("proton"), "offered again");
+            // Setting it in Steam settles it.
+            let set = settings(&[(7, "GE-Proton10-1"), (entry.appid, "GE-Proton10-1")]);
+            std::fs::write(steam.config_vdf(), set).unwrap();
+            assert_eq!(state(), None);
+            std::fs::remove_dir_all(&steam.root).unwrap();
+        }
+
+        /// Only what decides whether a shortcut is kept: a real uninstall would delete this
+        /// computer's copy of the app.
+        #[test]
+        fn an_installers_prefix_is_noticed() {
+            let (steam, _) = steam_with("prefix", &settings(&[]));
+            assert!(!steam.has_prefix(9));
+            std::fs::create_dir_all(steam.root.join("steamapps/compatdata/9/pfx/drive_c")).unwrap();
+            assert!(steam.has_prefix(9));
+            std::fs::remove_dir_all(&steam.root).unwrap();
+        }
     }
 }

@@ -13,6 +13,8 @@ pub struct Config {
     pub steamgriddb_key: String,
     /// Look for a newer release on GitHub when the window opens.
     pub check_updates: bool,
+    /// The Battle.net to use when there are several (its Battle.net.exe). Empty = not chosen.
+    pub bnet_exe: String,
     /// Per-game launch timings, keyed by lowercase launch code. Only games with changes appear.
     pub games: BTreeMap<String, GameSettings>,
 }
@@ -22,6 +24,7 @@ impl Default for Config {
         Config {
             steamgriddb_key: String::new(),
             check_updates: true,
+            bnet_exe: String::new(),
             games: BTreeMap::new(),
         }
     }

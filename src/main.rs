@@ -5,11 +5,13 @@
 mod artwork;
 mod bnet;
 mod config;
+mod flow;
 mod gui;
 mod net;
 mod procs;
 mod run;
 mod setup;
+mod status;
 mod steam;
 mod time;
 mod update;
@@ -18,7 +20,7 @@ mod vdf_text;
 #[cfg(windows)]
 mod winmsg;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -39,6 +41,9 @@ struct Cli {
 enum Command {
     /// Launch a game through Battle.net (what the Steam shortcuts run).
     Run(run::RunArgs),
+    /// Draw the launch status screen (started by `run`, which tells it what to show).
+    #[command(hide = true)]
+    Status,
     /// List detected Steam accounts, Battle.net games, and shortcuts made by this app.
     List(AccountArgs),
     /// Add games to Steam, by launch code or name (e.g. WoWF).
@@ -109,6 +114,14 @@ fn main() {
     let code = match cli.command {
         None => report(gui::run()),
         Some(Command::Run(args)) => run::run(args),
+        // `run` notices when this fails, and falls back to a message box or notification.
+        Some(Command::Status) => status::run().map_or_else(
+            |e| {
+                eprintln!("{e:#}");
+                1
+            },
+            |()| 0,
+        ),
         Some(Command::List(args)) => report(list(&args)),
         Some(Command::Add(args)) => report(edit(&args, true)),
         Some(Command::Remove(args)) => report(edit(&args, false)),
@@ -145,6 +158,15 @@ fn pick_account(steam: &steam::SteamInstall, id: Option<u32>) -> Result<steam::A
     }
 }
 
+/// The Battle.net to use, as the window would choose it for this account.
+fn pick_bnet(mut envs: Vec<bnet::BnetEnv>, shortcuts_path: &Path) -> Option<bnet::BnetEnv> {
+    let shortcuts = steam::Shortcuts::load(shortcuts_path)
+        .map(|s| s.entries())
+        .unwrap_or_default();
+    let i = setup::pick_env(&envs, &config::Config::load(), &shortcuts);
+    (i < envs.len()).then(|| envs.swap_remove(i))
+}
+
 fn list(args: &AccountArgs) -> Result<()> {
     let steam = steam::SteamInstall::find().context("Steam wasn't found")?;
     println!("Steam: {}", steam.root.display());
@@ -160,6 +182,7 @@ fn list(args: &AccountArgs) -> Result<()> {
             }
         );
     }
+    let account = pick_account(&steam, args.account)?;
     let envs = bnet::find_bnet();
     if envs.is_empty() {
         println!("Battle.net: not found");
@@ -167,8 +190,9 @@ fn list(args: &AccountArgs) -> Result<()> {
     for e in &envs {
         println!("Battle.net: {}", e.bnet_exe.display());
     }
+    let env = pick_bnet(envs, &account.shortcuts_path());
     println!("Games:");
-    for row in setup::game_rows(envs.first(), &config::Config::load()) {
+    for row in setup::game_rows(env.as_ref(), &config::Config::load()) {
         if row.installed {
             println!(
                 "  {:<8} {} (installed: {})",
@@ -178,7 +202,6 @@ fn list(args: &AccountArgs) -> Result<()> {
             );
         }
     }
-    let account = pick_account(&steam, args.account)?;
     println!("Shortcuts in account {}:", account.id);
     for s in steam::Shortcuts::load(&account.shortcuts_path())?.entries() {
         if !s.is_ours() {
@@ -196,8 +219,15 @@ fn list(args: &AccountArgs) -> Result<()> {
 
 fn edit(args: &EditArgs, add: bool) -> Result<()> {
     let steam = steam::SteamInstall::find().context("Steam wasn't found")?;
-    let envs = bnet::find_bnet();
-    let rows = setup::game_rows(envs.first(), &config::Config::load());
+    let (path, real) = match &args.shortcuts_file {
+        Some(p) => (p.clone(), false),
+        None => (
+            pick_account(&steam, args.account.account)?.shortcuts_path(),
+            true,
+        ),
+    };
+    let env = pick_bnet(bnet::find_bnet(), &path);
+    let rows = setup::game_rows(env.as_ref(), &config::Config::load());
     let mut picked = Vec::new();
     for g in &args.games {
         let row = rows
@@ -222,59 +252,44 @@ fn edit(args: &EditArgs, add: bool) -> Result<()> {
         }
     };
 
-    let (path, real) = match &args.shortcuts_file {
-        Some(p) => (p.clone(), false),
-        None => (
-            pick_account(&steam, args.account.account)?.shortcuts_path(),
-            true,
-        ),
-    };
     let restart = real && args.restart_steam && steam::SteamInstall::is_running();
     if real && !restart && steam::SteamInstall::is_running() {
         bail!("Steam is running. Close it first, or pass --restart-steam.");
     }
-    if restart {
-        if setup::in_game_mode() {
-            bail!("Switch to Desktop Mode first: Steam can't be restarted in Game Mode.");
+    if restart && setup::in_game_mode() {
+        bail!("Switch to Desktop Mode first: Steam can't be restarted in Game Mode.");
+    }
+    if let Some(key) = &args.artwork {
+        let key = if key.is_empty() {
+            config::Config::load().steamgriddb_key
+        } else {
+            key.clone()
+        };
+        if key.is_empty() {
+            bail!("--artwork needs a SteamGridDB API key: --artwork <key>, or save one in the app");
         }
+        // Before closing Steam, so a slow download doesn't keep it closed.
+        let games = setup::planned_ids(&path, env.as_ref(), &changes.add)?;
+        for line in setup::fetch_artwork(&path, &games, &key) {
+            println!("{line}");
+        }
+    }
+    if restart {
         println!("Closing Steam...");
         steam.shutdown()?;
     }
     let result = setup::apply(
         &steam,
         &path,
-        envs.first(),
+        env.as_ref(),
         &changes,
         args.launcher.as_deref(),
         real,
     )
-    .and_then(|applied| {
-        for line in &applied.lines {
+    .map(|applied| {
+        for line in &applied {
             println!("{line}");
         }
-        if let Some(key) = &args.artwork {
-            let key = if key.is_empty() {
-                config::Config::load().steamgriddb_key
-            } else {
-                key.clone()
-            };
-            if key.is_empty() {
-                bail!(
-                    "--artwork needs a SteamGridDB API key: --artwork <key>, or save one in the app"
-                );
-            }
-            let grid = path
-                .parent()
-                .context("shortcuts file has no folder")?
-                .join("grid");
-            for (appid, name) in &applied.added {
-                match artwork::fetch(name, *appid, &grid, &key) {
-                    Ok(line) => println!("{line}"),
-                    Err(e) => println!("{name}: artwork failed: {e:#}"),
-                }
-            }
-        }
-        Ok(())
     });
     if restart {
         println!("Starting Steam...");
@@ -340,8 +355,8 @@ fn with_steam_closed<T>(
 fn update_all(args: &SteamArgs) -> Result<()> {
     let steam = steam::SteamInstall::find().context("Steam wasn't found")?;
     let account = pick_account(&steam, args.account.account)?;
-    let envs = bnet::find_bnet();
-    let rows = setup::game_rows(envs.first(), &config::Config::load());
+    let env = pick_bnet(bnet::find_bnet(), &account.shortcuts_path());
+    let rows = setup::game_rows(env.as_ref(), &config::Config::load());
     let shortcuts = steam::Shortcuts::load(&account.shortcuts_path())?.entries();
     let update: Vec<&setup::GameRow> = rows
         .iter()
@@ -363,13 +378,13 @@ fn update_all(args: &SteamArgs) -> Result<()> {
         setup::apply(
             &steam,
             &account.shortcuts_path(),
-            envs.first(),
+            env.as_ref(),
             &changes,
             None,
             true,
         )
     })?;
-    for line in applied.lines {
+    for line in applied {
         println!("{line}");
     }
     Ok(())
@@ -378,9 +393,9 @@ fn update_all(args: &SteamArgs) -> Result<()> {
 fn uninstall(args: &SteamArgs) -> Result<()> {
     let steam = steam::SteamInstall::find().context("Steam wasn't found")?;
     let account = pick_account(&steam, args.account.account)?;
-    let envs = bnet::find_bnet();
+    let env = pick_bnet(bnet::find_bnet(), &account.shortcuts_path());
     let lines = with_steam_closed(&steam, args.restart_steam, || {
-        setup::uninstall(&steam, &account.shortcuts_path(), envs.first())
+        setup::uninstall(&steam, &account.shortcuts_path(), env.as_ref())
     })?;
     for line in lines {
         println!("{line}");

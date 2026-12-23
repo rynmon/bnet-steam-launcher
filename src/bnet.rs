@@ -35,12 +35,48 @@ pub struct Install {
     pub install_path: String,
     /// Version folder inside the install path, e.g. "_forever_" (empty for most games).
     pub subfolder: String,
+    /// How far along Battle.net says it is, if it says anything.
+    pub state: Option<ProductState>,
+}
+
+/// Battle.net's own view of whether a game is ready to play.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProductState {
+    pub playable: bool,
+    pub up_to_date: bool,
+    /// Update progress, 0 to 1.
+    pub progress: Option<f64>,
+    /// Bytes left to download.
+    pub remaining: u64,
+}
+
+impl ProductState {
+    /// The update holding the game back, if there is one. A game Battle.net calls playable only
+    /// counts as updating while there's visibly something left to do.
+    pub fn update(&self) -> Option<crate::flow::Update> {
+        let under_way = !self.up_to_date
+            && (self.remaining > 0 || self.progress.is_some_and(|p| p > 0.0 && p < 1.0));
+        (!self.playable || under_way).then_some(crate::flow::Update {
+            progress: self.progress,
+            remaining: self.remaining,
+        })
+    }
 }
 
 /// Battle.net's own components, which are in product.db but aren't games.
 const NOT_GAMES: &[&str] = &["agent", "battle.net", "bna", "bdk", "bdko"];
 
 impl Install {
+    /// The folder the game itself runs from: its version's own folder where it has one, so that
+    /// e.g. WoW and WoW Forever, installed side by side, aren't taken for each other.
+    pub fn game_dir(&self) -> String {
+        let path = self.install_path.trim_end_matches(['/', '\\']);
+        match self.subfolder.trim_matches(['/', '\\']) {
+            "" => self.install_path.clone(),
+            sub => format!("{path}/{sub}"),
+        }
+    }
+
     pub fn is_game(&self) -> bool {
         !NOT_GAMES.contains(&self.uid.to_ascii_lowercase().as_str())
             && !NOT_GAMES.contains(&self.product_code.to_ascii_lowercase().as_str())
@@ -63,7 +99,9 @@ impl Install {
 //
 // product.db is a protobuf message. Only the fields needed here are read, straight from the wire
 // format, so no schema or protobuf dependency is needed:
-//   1 (repeated) ProductInstall { 1 uid, 2 product_code, 3 Settings { 1 install_path, 13 subfolder } }
+//   1 (repeated) ProductInstall { 1 uid, 2 product_code, 3 Settings { 1 install_path, 13 subfolder },
+//     4 CachedState { 1 Base { 2 playable, 3 update_complete },
+//       4 UpdateProgress { 2 progress (double), 5 download_remaining } } }
 
 fn varint(data: &[u8], pos: &mut usize) -> Result<u64> {
     let mut result = 0u64;
@@ -80,18 +118,37 @@ fn varint(data: &[u8], pos: &mut usize) -> Result<u64> {
     bail!("varint too long")
 }
 
-/// Iterates (field number, length-delimited payload) pairs; other wire types are skipped.
+enum Field<'a> {
+    Varint(u64),
+    Fixed64([u8; 8]),
+    Bytes(&'a [u8]),
+}
+
+/// The (field number, length-delimited payload) pairs of a message.
 fn fields(data: &[u8]) -> Result<Vec<(u64, &[u8])>> {
+    Ok(all_fields(data)?
+        .into_iter()
+        .filter_map(|(n, f)| match f {
+            Field::Bytes(b) => Some((n, b)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Every (field number, value) pair of a message; 32-bit values, which aren't needed, are skipped.
+fn all_fields(data: &[u8]) -> Result<Vec<(u64, Field<'_>)>> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
         let key = varint(data, &mut pos)?;
         let (field, wire) = (key >> 3, key & 7);
         match wire {
-            0 => {
-                varint(data, &mut pos)?;
+            0 => out.push((field, Field::Varint(varint(data, &mut pos)?))),
+            1 => {
+                let bytes = data.get(pos..pos + 8).context("truncated field")?;
+                out.push((field, Field::Fixed64(bytes.try_into()?)));
+                pos += 8;
             }
-            1 => pos += 8,
             5 => pos += 4,
             2 => {
                 let len = usize::try_from(varint(data, &mut pos)?)?;
@@ -99,7 +156,7 @@ fn fields(data: &[u8]) -> Result<Vec<(u64, &[u8])>> {
                     .checked_add(len)
                     .filter(|&e| e <= data.len())
                     .context("truncated field")?;
-                out.push((field, &data[pos..end]));
+                out.push((field, Field::Bytes(&data[pos..end])));
                 pos = end;
             }
             other => bail!("unsupported wire type {other}"),
@@ -119,6 +176,48 @@ fn string_field(data: &[u8], field: u64) -> Result<String> {
         .unwrap_or_default())
 }
 
+fn product_state(data: &[u8]) -> Result<Option<ProductState>> {
+    let parts = fields(data)?;
+    let part = |n| parts.iter().find(|(f, _)| *f == n).map(|(_, b)| *b);
+    let Some(base) = part(1) else {
+        return Ok(None);
+    };
+    let mut state = ProductState::default();
+    for (n, value) in all_fields(base)? {
+        match (n, value) {
+            (2, Field::Varint(v)) => state.playable = v != 0,
+            (3, Field::Varint(v)) => state.up_to_date = v != 0,
+            _ => {}
+        }
+    }
+    for (n, value) in all_fields(part(4).unwrap_or_default())? {
+        match (n, value) {
+            (2, Field::Fixed64(b)) => state.progress = Some(f64::from_le_bytes(b)),
+            (5, Field::Varint(v)) => state.remaining = v,
+            _ => {}
+        }
+    }
+    Ok(Some(state))
+}
+
+/// The installs a launch code stands for.
+pub fn installs_for(code: &str, product_db: &Path) -> Vec<Install> {
+    let game = catalog()
+        .into_iter()
+        .find(|g| g.code.eq_ignore_ascii_case(code));
+    read_product_db(product_db)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| {
+            i.is_game()
+                && match &game {
+                    Some(g) => i.matches(g),
+                    None => i.product_code.eq_ignore_ascii_case(code),
+                }
+        })
+        .collect()
+}
+
 pub fn parse_product_db(data: &[u8]) -> Result<Vec<Install>> {
     let mut installs = Vec::new();
     for (field, install) in fields(data)? {
@@ -130,6 +229,11 @@ pub fn parse_product_db(data: &[u8]) -> Result<Vec<Install>> {
             product_code: string_field(install, 2)?,
             install_path: String::new(),
             subfolder: String::new(),
+            // Only for show, so a layout change here mustn't hide the game.
+            state: fields(install)?
+                .into_iter()
+                .find(|(f, _)| *f == 4)
+                .and_then(|(_, b)| product_state(b).ok().flatten()),
         };
         if let Some((_, settings)) = fields(install)?.into_iter().find(|(f, _)| *f == 3) {
             entry.install_path = string_field(settings, 1)?;
@@ -300,6 +404,19 @@ impl BnetEnv {
     }
 }
 
+/// Battle.net's installed-games database: in a Wine prefix (the folder holding `drive_c`), or
+/// this PC's own.
+pub fn product_db_path(prefix: Option<&Path>) -> PathBuf {
+    match prefix {
+        Some(p) => p.join("drive_c").join("ProgramData"),
+        None => std::env::var_os("ProgramData")
+            .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from),
+    }
+    .join("Battle.net")
+    .join("Agent")
+    .join("product.db")
+}
+
 #[cfg(windows)]
 pub fn find_bnet() -> Vec<BnetEnv> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -323,17 +440,12 @@ pub fn find_bnet() -> Vec<BnetEnv> {
             candidates.push(PathBuf::from(pf).join("Battle.net").join("Battle.net.exe"));
         }
     }
-    let program_data = std::env::var_os("ProgramData")
-        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
     candidates
         .into_iter()
         .find(|c| c.is_file())
         .map(|bnet_exe| BnetEnv {
             bnet_exe,
-            product_db: program_data
-                .join("Battle.net")
-                .join("Agent")
-                .join("product.db"),
+            product_db: product_db_path(None),
             compatdata: None,
         })
         .into_iter()
@@ -361,16 +473,14 @@ pub fn find_bnet() -> Vec<BnetEnv> {
             if bnet_exe.is_file() {
                 out.push(BnetEnv {
                     bnet_exe,
-                    product_db: drive_c
-                        .join("ProgramData")
-                        .join("Battle.net")
-                        .join("Agent")
-                        .join("product.db"),
+                    product_db: product_db_path(Some(&compat.join("pfx"))),
                     compatdata: Some(compat),
                 });
             }
         }
     }
+    // Folders are listed in no particular order; keep the choice the same every time.
+    out.sort_by(|a, b| a.bnet_exe.cmp(&b.bnet_exe));
     out
 }
 
@@ -401,8 +511,37 @@ mod tests {
         assert_eq!(installs[0].subfolder, "_forever_");
         assert!(installs[0].is_game());
         assert!(!installs[1].is_game());
+        assert_eq!(installs[0].state, None, "no state recorded");
+        assert_eq!(
+            installs[0].game_dir(),
+            "O:/Blizzard/World of Warcraft/_forever_"
+        );
         let wowf = catalog().into_iter().find(|g| g.code == "WoWF").unwrap();
         assert!(installs[0].matches(&wowf));
+    }
+
+    #[test]
+    fn update_progress() {
+        let install = |base: &[u8], progress: Option<f64>, remaining: u8| {
+            let mut update = Vec::new();
+            if let Some(p) = progress {
+                update.push(2 << 3 | 1);
+                update.extend(p.to_le_bytes());
+            }
+            update.extend([5 << 3, remaining]);
+            let state = [ld(1, base), ld(4, &update)].concat();
+            let install = [ld(1, b"wow"), ld(2, b"wow"), ld(4, &state)].concat();
+            let state = parse_product_db(&ld(1, &install)).unwrap()[0].state.clone();
+            state.unwrap().update()
+        };
+        const PLAYABLE: [u8; 2] = [2 << 3, 1];
+        const UP_TO_DATE: [u8; 2] = [3 << 3, 1];
+        let ready = [PLAYABLE, UP_TO_DATE].concat();
+        assert_eq!(install(&ready, Some(1.0), 0), None);
+        assert_eq!(install(&PLAYABLE, None, 0), None, "nothing under way");
+        let updating = install(&PLAYABLE, Some(0.25), 9).unwrap();
+        assert_eq!((updating.progress, updating.remaining), (Some(0.25), 9));
+        assert!(install(&[], None, 0).is_some(), "not playable yet");
     }
 
     fn env_in(dir: &Path) -> BnetEnv {

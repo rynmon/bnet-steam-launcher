@@ -23,8 +23,7 @@ fn default_for(option: &str) -> u64 {
     match option {
         "--startup-wait" => 120,
         "--retry-after" | "--relaunch-grace" => 10,
-        "--settle-delay" if cfg!(windows) => 3,
-        _ => 8,
+        _ => 3,
     }
 }
 
@@ -55,7 +54,7 @@ impl App {
                 return;
             }
             if ui
-                .add_enabled(self.working.is_none(), egui::Button::new("Update now"))
+                .add_enabled(!self.busy(), egui::Button::new("Update now"))
                 .on_hover_text(
                     "Downloads it from GitHub, checks it against its published checksum, and \
                      reopens the app. Your shortcuts use the new version straight away.",
@@ -161,9 +160,8 @@ impl App {
                                 "Not found in any Proton prefix."
                             },
                         );
-                        let can = self.working.is_none()
-                            && !self.accounts.is_empty()
-                            && !setup::in_game_mode();
+                        let can =
+                            !self.busy() && !self.accounts.is_empty() && !setup::in_game_mode();
                         if ui
                             .add_enabled(can, egui::Button::new("Install Battle.net"))
                             .on_hover_text(if cfg!(windows) {
@@ -193,6 +191,10 @@ impl App {
                             }
                         });
                     if before != self.env {
+                        self.config.bnet_exe = self.envs[self.env].bnet_exe.display().to_string();
+                        if let Err(e) = self.config.save() {
+                            self.result = Some(Err(format!("Couldn't save the choice: {e:#}")));
+                        }
                         self.reload();
                     }
                 }
@@ -260,6 +262,9 @@ impl App {
                     }
                     (Some("settings"), _) => {
                         "In Steam - will be updated with the new settings".to_string()
+                    }
+                    (Some("proton"), _) => {
+                        "In Steam - will be set to the Proton version Battle.net uses".to_string()
                     }
                     (Some(_), _) => {
                         "In Steam - will be updated to this version of the app".to_string()
@@ -434,7 +439,7 @@ impl App {
                 }
                 if ui
                     .add_enabled(
-                        self.working.is_none() && self.steam.is_some() && !self.accounts.is_empty(),
+                        !self.busy() && self.steam.is_some() && !self.accounts.is_empty(),
                         egui::Button::new("Uninstall..."),
                     )
                     .clicked()
@@ -493,6 +498,7 @@ impl App {
                 s[..1].to_uppercase() + &s[1..]
             };
             let can_save = ready
+                && !self.busy()
                 && (!pending.is_empty() || setting)
                 && !(!pending.is_empty() && setup::in_game_mode());
             if ui
