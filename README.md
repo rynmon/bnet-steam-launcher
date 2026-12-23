@@ -38,7 +38,7 @@ After the first run the app is in the Start menu as **bnet-steam-launcher**, so 
 
 ### SteamOS (Steam Deck, Steam Machine)
 
-1. Switch to **Desktop Mode** and download `bnet-launcher-linux-x86_64` from [Releases](https://github.com/rynmon/bnet-steam-launcher/releases/latest). Right-click it → Properties → Permissions → tick **Is executable**, then open it.
+1. Switch to **Desktop Mode** and download `bnet-launcher-linux-x86_64.AppImage` from [Releases](https://github.com/rynmon/bnet-steam-launcher/releases/latest). Right-click it → Properties → Permissions → tick **Is executable**, then open it.
 2. If Battle.net isn't installed, press **Install Battle.net**. It downloads Battle.net's official installer and adds a **"Battle.net"** shortcut to Steam that runs it with Proton (GE-Proton if you have it installed), then starts it. Install Battle.net with the default path, sign in, install your games, then press **Refresh**.
 
    **Keep that "Battle.net" shortcut.** Battle.net and your games are installed inside its Proton prefix; removing the shortcut can make Steam delete them. The app never removes it.
@@ -47,7 +47,9 @@ After the first run the app is in the Start menu as **bnet-steam-launcher**, so 
 5. Optional: set a controller layout in each new shortcut's Properties.
 6. Go back to Game Mode and press Play.
 
-After the first run the app is in the application menu as **bnet-steam-launcher**.
+After the first run the app is in the application menu as **bnet-steam-launcher**. **Save to Steam** installs its own copy for the shortcuts to run, so once you've saved you can delete the AppImage. Use the menu entry from then on: that's the copy **Update now** updates.
+
+Releases also have the same program without the AppImage packaging, as `bnet-launcher-linux-x86_64`.
 
 ## Using the app
 
@@ -166,7 +168,9 @@ cargo build --release
 cargo test
 ```
 
-The game list is [games.json](games.json); a test keeps it in step with [LAUNCH_CODES.md](LAUNCH_CODES.md). The app icon is drawn by [assets/make_icon.py](assets/make_icon.py). Pushing a `v*` tag builds both executables and attaches them to the GitHub release.
+On Linux, `packaging/build-appimage.sh target/release/bnet-launcher bnet-launcher.AppImage` packs the result into an AppImage.
+
+The game list is [games.json](games.json); a test keeps it in step with [LAUNCH_CODES.md](LAUNCH_CODES.md). The app icon is drawn by [assets/make_icon.py](assets/make_icon.py). Pushing a `v*` tag builds the Windows executable, the Linux executable and the AppImage, and attaches them to the GitHub release.
 
 ## Disclaimer
 

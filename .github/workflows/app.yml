@@ -38,10 +38,16 @@ jobs:
       - name: Name the binary
         shell: bash
         run: cp "target/release/${{ matrix.exe }}" "${{ matrix.asset }}"
+      - name: AppImage
+        if: runner.os == 'Linux'
+        run: |
+          packaging/build-appimage.sh "${{ matrix.asset }}" "${{ matrix.asset }}.AppImage"
+          "./${{ matrix.asset }}.AppImage" --appimage-extract-and-run --version
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+          # On Linux this also matches the AppImage.
+          path: ${{ matrix.asset }}*
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

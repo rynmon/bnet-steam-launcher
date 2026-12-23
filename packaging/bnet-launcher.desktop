@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=bnet-steam-launcher
+Comment=Add Battle.net games to Steam with in-game status, overlay and Steam Input
+Exec=bnet-launcher
+Icon=bnet-launcher
+Terminal=false
+Categories=Game;Utility;
+StartupWMClass=bnet-launcher
