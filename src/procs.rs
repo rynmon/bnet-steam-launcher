@@ -1,6 +1,8 @@
 //! Process lookups. Game and Battle.net processes are described by their Windows exe path, on
 //! Windows natively and on Linux as seen through Wine.
 
+use std::time::{Duration, Instant};
+
 use crate::flow::Windows;
 
 #[derive(Clone, Debug)]
@@ -299,12 +301,66 @@ pub fn stop(pids: &[u32], force: bool) {
 pub struct BnetWindows {
     #[cfg(not(windows))]
     x11: Option<(x11rb::rust_connection::RustConnection, usize)>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    keep_down: KeepDown,
 }
 
 impl BnetWindows {
     #[cfg(windows)]
     pub fn look(&mut self, pids: &[u32]) -> Windows {
-        sort_titles(window_titles(pids))
+        sort_titles(visible_windows(pids).into_iter().map(|w| w.1).collect())
+    }
+
+    /// Windows: minimizes Battle.net's main window if it just came up by itself, so it doesn't
+    /// cover the status screen. It's minimized rather than hidden so that it stays on the
+    /// taskbar, within reach. The login window is left alone.
+    #[cfg(windows)]
+    pub fn keep_down(&mut self, pids: &[u32]) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_SHOWMINNOACTIVE, ShowWindowAsync,
+        };
+        let up: Vec<isize> = visible_windows(pids)
+            .into_iter()
+            .filter(|(w, title)| is_main_title(title) && unsafe { IsIconic(*w as _) } == 0)
+            .map(|(w, _)| w)
+            .collect();
+        for window in self.keep_down.check(Instant::now(), &up) {
+            unsafe {
+                ShowWindowAsync(window as _, SW_SHOWMINNOACTIVE);
+            }
+        }
+    }
+
+    /// Windows: brings Battle.net's windows back up, in front.
+    #[cfg(windows)]
+    pub fn bring_up(&mut self, pids: &[u32]) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+        };
+        for (window, title) in visible_windows(pids) {
+            if title.trim().is_empty() {
+                continue;
+            }
+            unsafe {
+                if IsIconic(window as _) != 0 {
+                    ShowWindowAsync(window as _, SW_RESTORE);
+                }
+                SetForegroundWindow(window as _);
+            }
+        }
+    }
+
+    /// Only needed on Windows. In Game Mode one window shows at a time, and the status screen
+    /// keeps itself in front.
+    #[cfg(not(windows))]
+    pub fn keep_down(&mut self, _pids: &[u32]) {}
+
+    #[cfg(not(windows))]
+    pub fn bring_up(&mut self, _pids: &[u32]) {}
+
+    /// A launch command was just sent, which can bring Battle.net's window up.
+    pub fn command_sent(&mut self) {
+        self.keep_down.sent(Instant::now());
     }
 
     /// Linux: through the X server Proton shows windows on. Under gamescope that's the game's own.
@@ -326,16 +382,23 @@ impl BnetWindows {
     }
 }
 
+fn is_main_title(title: &str) -> bool {
+    let title = title.trim();
+    title.eq_ignore_ascii_case("Battle.net") || title.eq_ignore_ascii_case("Blizzard Battle.net")
+}
+
 fn sort_titles(titles: Vec<String>) -> Windows {
     let mut w = Windows {
         known: true,
         ..Default::default()
     };
     for title in titles {
-        let title = title.trim().to_lowercase();
-        if title == "battle.net" || title == "blizzard battle.net" {
+        if is_main_title(&title) {
             w.main = true;
-        } else if title.contains("battle.net")
+            continue;
+        }
+        let title = title.to_lowercase();
+        if title.contains("battle.net")
             && !["setup", "update", "install"]
                 .iter()
                 .any(|s| title.contains(s))
@@ -404,16 +467,16 @@ fn wine_window_titles(
     Ok(titles)
 }
 
-/// The titles of these processes' visible top-level windows.
+/// These processes' visible top-level windows (minimized ones included): handle and title.
 #[cfg(windows)]
-fn window_titles(pids: &[u32]) -> Vec<String> {
+fn visible_windows(pids: &[u32]) -> Vec<(isize, String)> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     };
     struct Search<'a> {
         pids: &'a [u32],
-        titles: Vec<String>,
+        found: Vec<(isize, String)>,
     }
     unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
         unsafe {
@@ -427,19 +490,66 @@ fn window_titles(pids: &[u32]) -> Vec<String> {
                 let mut buf = [0u16; 256];
                 let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
                 let len = usize::try_from(len).unwrap_or(0);
-                search.titles.push(String::from_utf16_lossy(&buf[..len]));
+                let title = String::from_utf16_lossy(&buf[..len]);
+                search.found.push((hwnd as isize, title));
             }
             1
         }
     }
     let mut search = Search {
         pids,
-        titles: Vec::new(),
+        found: Vec::new(),
     };
     unsafe {
         EnumWindows(Some(visit), &mut search as *mut Search as LPARAM);
     }
-    search.titles
+    search.found
+}
+
+/// Decides when Battle.net's main window should be minimized: when it opens, and when a launch
+/// command brings it up. If it comes up at any other time the player opened it, and from then on
+/// it's left alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Default)]
+struct KeepDown {
+    /// Each window, and until when it's kept down.
+    seen: Vec<(isize, Instant)>,
+    sent_until: Option<Instant>,
+    opened_by_player: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl KeepDown {
+    const AFTER_OPENING: Duration = Duration::from_secs(5);
+    const AFTER_COMMAND: Duration = Duration::from_secs(4);
+
+    fn sent(&mut self, now: Instant) {
+        self.sent_until = Some(now + Self::AFTER_COMMAND);
+    }
+
+    /// Of the main windows that are up (not minimized) now, the ones to minimize.
+    fn check(&mut self, now: Instant, up: &[isize]) -> Vec<isize> {
+        let mut down = Vec::new();
+        for &window in up {
+            let until = match self.seen.iter().find(|(w, _)| *w == window) {
+                Some(&(_, until)) => until,
+                None => {
+                    let until = now + Self::AFTER_OPENING;
+                    self.seen.push((window, until));
+                    until
+                }
+            };
+            if now < until || self.sent_until.is_some_and(|t| now < t) {
+                down.push(window);
+            } else {
+                self.opened_by_player = true;
+            }
+        }
+        if self.opened_by_player {
+            down.clear();
+        }
+        down
+    }
 }
 
 #[cfg(test)]
@@ -488,6 +598,79 @@ mod tests {
             look(&["Battle.net Update", "World of Warcraft"]),
             (false, false)
         );
+    }
+
+    #[test]
+    fn battlenet_is_only_minimized_when_it_came_up_by_itself() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut k = KeepDown::default();
+        assert_eq!(k.check(at(0), &[1]), [1], "just opened");
+        assert!(k.check(at(1), &[]).is_empty());
+        k.sent(at(10));
+        assert_eq!(k.check(at(12), &[1]), [1], "raised by a command");
+        assert_eq!(
+            k.check(at(20), &[2]),
+            [2],
+            "another window, e.g. after signing in"
+        );
+        assert!(k.check(at(40), &[1]).is_empty(), "opened by the player");
+        k.sent(at(41));
+        assert!(k.check(at(42), &[1]).is_empty(), "and left alone since");
+    }
+
+    /// With a real maximized window, standing in for Battle.net's.
+    #[cfg(windows)]
+    #[test]
+    fn minimizes_and_restores_a_real_window() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (class, title) = (wide("STATIC"), wide("Battle.net"));
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE,
+                0,
+                0,
+                600,
+                400,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!window.is_null());
+        let settle = || {
+            let end = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < end {
+                unsafe {
+                    let mut msg = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let minimized = || unsafe { IsIconic(window) != 0 };
+        let pids = [std::process::id()];
+        let mut windows = BnetWindows::default();
+        settle();
+        assert!(!minimized());
+        windows.keep_down(&pids);
+        settle();
+        assert!(minimized());
+        assert!(windows.look(&pids).main, "still seen while minimized");
+        windows.bring_up(&pids);
+        settle();
+        assert!(!minimized());
+        unsafe {
+            assert!(IsZoomed(window) != 0, "maximized again, as it was");
+            DestroyWindow(window);
+        }
     }
 
     #[test]

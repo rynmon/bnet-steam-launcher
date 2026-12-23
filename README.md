@@ -65,6 +65,7 @@ After the first run the app is in the application menu as **bnet-steam-launcher*
 
 After you press Play, a full-screen page in Game Mode and Big Picture (a window on the desktop) shows where things are: **Starting Battle.net**, **Sign in to Battle.net**, **Updating** the game, or what went wrong. Use a controller (left/right, A, and B to cancel), the keyboard, a mouse or touch.
 
+- On Windows, Battle.net stays minimized meanwhile. Open it from the taskbar and it's left open.
 - **Show Battle.net** closes the page so you can sign in or press Update. The game still starts by itself afterwards.
 - **Cancel** closes Battle.net and ends the launch.
 - **Try again** appears if the game didn't start.

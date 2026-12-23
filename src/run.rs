@@ -797,6 +797,7 @@ fn start_game(
             commands += 1;
             log(&format!("Sending launch command ({commands})"));
             session.launch.send_launch(&args.code);
+            windows.command_sent();
         }
 
         if hidden {
@@ -819,9 +820,14 @@ fn start_game(
                     log("Showing Battle.net");
                     status.close();
                     hidden = true;
+                    windows.bring_up(&bnet_pids());
                 }
                 Some(_) => return Err(Failure::Cancelled),
                 None => {}
+            }
+            // Only with the status screen up: its Show Battle.net button is the way back.
+            if status.is_open() {
+                windows.keep_down(&pids);
             }
             std::thread::sleep(Duration::from_millis(50));
         }

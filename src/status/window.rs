@@ -270,6 +270,15 @@ impl eframe::App for Window {
             .then(|| self.screen.buttons.last().copied())
             .flatten();
         if let Some(button) = clicked.or(chosen).or(closed) {
+            // Windows only lets the program in front hand that place on: let the launcher put
+            // Battle.net there.
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    ASFW_ANY, AllowSetForegroundWindow,
+                };
+                AllowSetForegroundWindow(ASFW_ANY);
+            }
             reply(&Reply::Pressed(button));
             std::process::exit(0);
         }
