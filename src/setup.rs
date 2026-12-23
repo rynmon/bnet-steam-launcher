@@ -117,6 +117,19 @@ pub fn installed_exe_path() -> Result<PathBuf> {
         .join(exe_file_name()))
 }
 
+/// The file to open to start this app again. Inside an AppImage that's the AppImage itself:
+/// `current_exe()` is then in a temporary mount that disappears when the app exits.
+pub fn own_file() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // Both are set by the AppImage's runtime, and inherited by programs started from one, so they
+    // only count if this executable is inside that mount.
+    let mount = std::env::var_os("APPDIR").filter(|d| !d.is_empty());
+    match (mount, std::env::var_os("APPIMAGE")) {
+        (Some(mount), Some(file)) if exe.starts_with(&mount) => Some(file.into()),
+        _ => Some(exe),
+    }
+}
+
 /// Copies this executable to `installed_exe_path()` (unless that's what's running) and returns it.
 /// It also points the app's Start menu / application menu entry at that copy.
 pub fn install_self() -> Result<PathBuf> {

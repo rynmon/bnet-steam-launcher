@@ -23,7 +23,7 @@ pub fn run() -> anyhow::Result<()> {
     let exe = setup::installed_exe_path()
         .ok()
         .filter(|p| p.is_file())
-        .or_else(|| std::env::current_exe().ok());
+        .or_else(setup::own_file);
     if let Some(exe) = exe {
         let _ = setup::install_menu_entry(&exe);
     }
