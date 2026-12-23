@@ -158,7 +158,7 @@ mod imp {
                     match pad.file.read(&mut buf) {
                         Ok(0) => return false,
                         Ok(n) => {
-                            for e in buf[..n].chunks_exact(EVENT) {
+                            for e in buf[..n].as_chunks::<EVENT>().0 {
                                 let tail = &e[EVENT - 8..];
                                 let kind = u16::from_ne_bytes([tail[0], tail[1]]);
                                 let code = u16::from_ne_bytes([tail[2], tail[3]]);
